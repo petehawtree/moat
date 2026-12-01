@@ -6,7 +6,7 @@ import re
 
 from moat.committee.parser import extract_statements
 
-from .contracts import AI_TYPES, CHANNELS, PERSONAS, RUNS, fields, digest, identifier, is_digest, nonempty, require
+from .contracts import AI_TYPES, CHANNELS, PERSONAS, RUNS, TierBError, digest, fields, identifier, is_digest, nonempty, require
 
 SEGMENTATION_VERSION = "tier-b-thesis-segments-v1"
 _REFS = re.compile(r"\[\s*refs\s*:[^\]]*\]", re.I)
@@ -21,8 +21,20 @@ _PATH = re.compile(
     r"|(?<!\w)(?:~[/\\]|/(?:users|home|private|tmp|var)/)"
 )
 _CORPORATE_SUFFIX = re.compile(r"(?i)(?:[ ,]+(?:incorporated|inc\.?|corporation|corp\.?|limited|ltd\.?|plc|llc|co\.?))+$")
+_EXCHANGE = r"(?:NYSE(?: AMERICAN)?|NASDAQ|AMEX|NYSEARCA|OTC(?:QX|QB)?)"
 _ABBREVIATION = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|St|vs|approx|Inc|Corp|Ltd|Co|e\.g|i\.e)|(?:\b[A-Za-z]\.)+[A-Za-z])\.$", re.I)
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])[ \t]+(?=[\"“‘'(]*[A-Z0-9])")
+_PERSONA_TEXT_COLUMNS = {
+    "bear": "bear_analyst_view",
+    "management_quality": "quality_analyst_view",
+    "bull_thesis": "investment_thesis",
+}
+_AI_PACKET_ABSTENTIONS = ("restricted_text", "invalid_claim_provenance")
+_COMMITTEE_PACKET_ABSTENTIONS = ("restricted_text", "invalid_statement_provenance", "missing_statement_text")
+
+
+class RestrictedPacketText(TierBError):
+    """A statement contains private paths or evaluation metadata."""
 
 
 def redactions(names: dict[str, list[str]]) -> tuple[tuple[str, re.Pattern], ...]:
@@ -31,18 +43,22 @@ def redactions(names: dict[str, list[str]]) -> tuple[tuple[str, re.Pattern], ...
         for value in sorted(set(values), key=lambda name: (-len(name), name)):
             for variant in dict.fromkeys((value, _CORPORATE_SUFFIX.sub("", value).strip())):
                 if len(variant) > 2:
-                    patterns.append((company, re.compile(r"(?<!\w)" + re.escape(variant) + r"(?!\w)", re.I)))
+                    flags = 0 if re.fullmatch(r"\w+", variant) else re.I
+                    patterns.append((company, re.compile(r"(?<!\w)" + re.escape(variant) + r"(?!\w)", flags)))
         symbols = {company, company.replace("-", ".")}
         for variant in sorted(symbols):
-            patterns.append((company, re.compile(r"(?<!\w)" + re.escape(variant) + r"(?!\w)")))
+            symbol = re.escape(variant)
+            if len(variant) < 3:
+                symbol = rf"(?:\$|(?i:{_EXCHANGE})\s*:\s*|(?i:ticker)(?:\s*[:=]\s*|\s+)){symbol}"
+            patterns.append((company, re.compile(rf"(?<!\w){symbol}(?!\w|[.-]\w)")))
     return tuple(patterns)
 
 
 def blind_text(text: str, company: str, patterns) -> str:
     require(nonempty(text), "empty Tier B packet text")
     sanitized = _REFS.sub("", text).strip()
-    require(not _CONTROL.search(sanitized) and not _PATH.search(sanitized)
-            and "[refs:" not in sanitized.lower(), "restricted metadata in Tier B packet text")
+    if _CONTROL.search(sanitized) or _PATH.search(sanitized) or "[refs:" in sanitized.lower():
+        raise RestrictedPacketText("restricted metadata in Tier B packet text")
     for owner, pattern in patterns:
         sanitized = pattern.sub("[company]" if owner == company else "[other company]", sanitized)
     require(nonempty(sanitized), "empty Tier B packet text after projection")
@@ -54,7 +70,8 @@ def split_thesis(text: str) -> list[str]:
     if not nonempty(text):
         return []
     text = _REFS.sub("", text)
-    require(not _CONTROL.search(text), "restricted metadata in Tier B investment thesis")
+    if _CONTROL.search(text):
+        raise RestrictedPacketText("restricted metadata in Tier B investment thesis")
     statements = []
     for line in text.splitlines():
         line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line).strip()
@@ -116,28 +133,35 @@ def _claims(conn, company, analysis_type, lineage, canonical, patterns):
 
 
 def _statements(conn, company, canonical, lineage, patterns):
-    fields = "bear_analyst_view, quality_analyst_view, investment_thesis"
+    columns = ", ".join(_PERSONA_TEXT_COLUMNS.values())
     outputs = []
     for run_id in lineage["reuse_chain"]:
-        row = conn.execute(f"SELECT {fields} FROM committee_verdicts WHERE run_id = ? AND ticker = ?",
+        row = conn.execute(f"SELECT {columns} FROM committee_verdicts WHERE run_id = ? AND ticker = ?",
                            (run_id, company)).fetchone()
-        require(row is not None, "missing Tier B committee text lineage")
-        outputs.append(tuple(row))
-    require(all(row == outputs[0] for row in outputs), "reused Tier B committee output differs from its source")
-    bear, quality, thesis = outputs[0]
-    statements = {
-        "bear": [statement.text for statement in extract_statements(bear or "")],
-        "management_quality": [statement.text for statement in extract_statements(quality or "")],
-        "bull_thesis": split_thesis(thesis),
-    }
+        if row is None:
+            return {channel: {"abstention": "invalid_statement_provenance"} for channel in PERSONAS}
+        outputs.append(row)
     result = {}
-    for channel, group in statements.items():
-        claims = []
-        for position, text in enumerate(group, 1):
-            claims.append({"id": identifier([SEGMENTATION_VERSION, canonical, lineage["run_id"], channel, position,
-                                             digest(text)]),
-                           "text": blind_text(text, canonical, patterns)})
-        result[channel] = claims
+    for channel, column in _PERSONA_TEXT_COLUMNS.items():
+        raw = outputs[0][column]
+        if any(row[column] != raw for row in outputs) or (raw is not None and not isinstance(raw, str)):
+            result[channel] = {"abstention": "invalid_statement_provenance"}
+            continue
+        try:
+            texts = (split_thesis(raw) if channel == "bull_thesis" else
+                     [statement.text for statement in extract_statements(raw or "")])
+            claims = [
+                {"id": identifier([SEGMENTATION_VERSION, canonical, lineage["run_id"], channel, position, digest(text)]),
+                 "text": blind_text(text, canonical, patterns)}
+                for position, text in enumerate(texts, 1)
+            ]
+            result[channel] = ({"claims": claims, "lineage": lineage,
+                                "content_sha256": digest([claim["text"] for claim in claims])}
+                               if claims else {"abstention": "missing_statement_text"})
+        except RestrictedPacketText:
+            result[channel] = {"abstention": "restricted_text"}
+        except TierBError:
+            result[channel] = {"abstention": "invalid_statement_provenance"}
     return result
 
 
@@ -153,22 +177,22 @@ def build_packets(conn, evidence: dict, patterns) -> dict:
                 if "abstention" in lineage:
                     ai_inputs[analysis_type] = lineage
                 else:
-                    content_hash, claims, insufficient = _claims(
-                        conn, row["database_ticker"], analysis_type, lineage, company, patterns,
-                    )
-                    ai_inputs[analysis_type] = {"content_sha256": content_hash, "claims": claims,
-                                                "insufficient_evidence": insufficient, "lineage": lineage}
+                    try:
+                        content_hash, claims, insufficient = _claims(
+                            conn, row["database_ticker"], analysis_type, lineage, company, patterns,
+                        )
+                        ai_inputs[analysis_type] = {"content_sha256": content_hash, "claims": claims,
+                                                    "insufficient_evidence": insufficient, "lineage": lineage}
+                    except RestrictedPacketText:
+                        ai_inputs[analysis_type] = {"abstention": "restricted_text"}
+                    except TierBError:
+                        ai_inputs[analysis_type] = {"abstention": "invalid_claim_provenance"}
             sections[channel] = {**ai_inputs[analysis_type], "bundle_id": row["bundles"][channel]}
         lineage = row["committee"]
-        statements = {} if "abstention" in lineage else _statements(conn, row["database_ticker"], company, lineage, patterns)
+        statements = ({channel: lineage for channel in PERSONAS} if "abstention" in lineage else
+                      _statements(conn, row["database_ticker"], company, lineage, patterns))
         for channel in PERSONAS:
-            claims = statements.get(channel, [])
-            sections[channel] = {"bundle_id": row["bundles"][channel]}
-            if claims:
-                sections[channel].update({"claims": claims, "lineage": lineage,
-                                          "content_sha256": digest([claim["text"] for claim in claims])})
-            else:
-                sections[channel]["abstention"] = lineage.get("abstention", "missing_statement_text")
+            sections[channel] = {**statements[channel], "bundle_id": row["bundles"][channel]}
         result[company] = sections
     return {"version": "tier-b-packets-v1", "segmentation": SEGMENTATION_VERSION,
             "runs": evidence["runs"], "companies": result}
@@ -188,8 +212,10 @@ def validate_packets(packets, evidence, cohort):
             require(isinstance(packet, dict), "invalid Tier B packet")
             if "abstention" in packet:
                 fields(packet, "bundle_id abstention")
-                require(packet["abstention"] == expected.get("abstention", "missing_statement_text")
-                        and (not is_ai or "abstention" in expected), "invalid Tier B packet abstention")
+                allowed = (_AI_PACKET_ABSTENTIONS if is_ai else _COMMITTEE_PACKET_ABSTENTIONS)
+                if "abstention" in expected:
+                    allowed = (expected["abstention"],)
+                require(packet["abstention"] in allowed, "invalid Tier B packet abstention")
             else:
                 fields(packet, "bundle_id claims lineage content_sha256" + (" insufficient_evidence" if is_ai else ""))
                 require(packet["lineage"] == expected and "abstention" not in expected

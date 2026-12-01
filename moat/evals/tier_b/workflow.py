@@ -177,9 +177,11 @@ def _names(data, cohort):
     return names
 
 
-def _human_cases(sample, units, themes, indexes, seed):
-    exchange, crosswalk = blind_exchange(units, seed)
-    packets = {crosswalk[digest(packet)]: packet for packet in exchange}
+def _human_cases(sample, exchange, crosswalk, themes, indexes):
+    packets = {}
+    for packet in exchange:
+        binding = crosswalk[digest(packet)]
+        packets[binding.unit_id] = (packet, binding)
     theme_by_id = {theme["id"]: theme for theme in themes}
     evidence = evidence_for_review(indexes, themes)
     result = []
@@ -188,7 +190,8 @@ def _human_cases(sample, units, themes, indexes, seed):
         scope = decision["scope_id"]
         case = {"id": decision["id"], "kind": decision["kind"], "theme_id": theme}
         if decision["kind"] == "match":
-            case["packet"] = packets[scope]
+            case["packet"], binding = packets[scope]
+            case["theme_id"] = next(alias for alias, stable in binding.theme_ids.items() if stable == theme)
         else:
             case["theme"] = theme_by_id[theme]
             case["filing_documents"] = evidence[scope]
@@ -291,6 +294,7 @@ def execute(action, data, repo, extra=None):
 
     require(record == bound_json(artifacts["consensus"]) and sample == bound_json(artifacts["sample"]),
             "Tier B aggregate release requires the frozen consensus and audit sample")
+    human_exchange, human_crosswalk = blind_exchange(units, seed)
     if action == "human-input":
         if extra is None:
             selection = sample["decisions"]
@@ -303,7 +307,7 @@ def execute(action, data, repo, extra=None):
             expanded_sample = audit_sample(links, consensus, scope, additional, seed)
             selection = [item for item in expanded_sample["decisions"] if item["category"] == "full_company"]
             name = "human-expansion-input.json"
-        output(name, _human_cases(selection, units, themes, indexes, seed))
+        output(name, _human_cases(selection, human_exchange, human_crosswalk, themes, indexes))
         return
 
     adjudications = bound_json(artifacts["human_decisions"])
@@ -312,7 +316,8 @@ def execute(action, data, repo, extra=None):
             "invalid Tier B human expansion cohort")
     expanded = audit_sample(links, consensus, scope, (*human, *expansion), seed)
     audit = verify_human(adjudications, sample, expanded, consensus, scope, artifacts["sample"]["sha256"],
-                         cohort=cohort, human_cohort=human, units=units)
+                         cohort=cohort, human_cohort=human,
+                         claim_aliases={binding.unit_id: binding.claim_ids for binding in human_crosswalk.values()})
     detail = company_rows(links, consensus, scope)
     output(RESULT_FILES["company_summary"], detail)
     summary = aggregate(detail, excluded)

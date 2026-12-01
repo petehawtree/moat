@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from dataclasses import dataclass
 
 from .contracts import RETRY_POLICY, RUBRIC_VERSION, SECTIONS, TierBError, decode_json, digest, fields, is_digest, nonempty, require
 from .evidence import timestamp
@@ -54,25 +55,42 @@ def _alias(seed: str, *parts: str) -> str:
     return hmac.new(bytes.fromhex(seed), digest(parts).encode("ascii"), hashlib.sha256).hexdigest()
 
 
-def blind_exchange(units: dict, seed: str) -> tuple[list[dict], dict]:
+@dataclass(frozen=True)
+class PacketBinding:
+    unit_id: str
+    theme_ids: dict[str, str]
+    claim_ids: dict[str, str]
+
+
+def _blind_rows(rows, seed, unit_id, kind):
+    ordered = sorted(rows, key=lambda row: _alias(seed, unit_id, kind, "order", row["id"]))
+    projected = [{"id": _alias(seed, unit_id, kind, "id", row["id"]), "text": row["text"]} for row in ordered]
+    aliases = {visible["id"]: original["id"] for visible, original in zip(projected, ordered)}
+    require(len(aliases) == len(rows), "duplicate identifier in blinded Tier B packet")
+    return projected, aliases
+
+
+def blind_exchange(units: dict, seed: str) -> tuple[list[dict], dict[str, PacketBinding]]:
     """Each judge receives one packet at a time, in a different keyed order."""
     require(is_digest(seed), "malformed Tier B shuffle seed")
     out = []
     crosswalk = {}
     for key in sorted(units, key=lambda item: _alias(seed, "packet_order", item)):
         unit = units[key]
+        themes, theme_ids = _blind_rows(unit["themes"], seed, key, "theme")
+        claims, claim_ids = _blind_rows(unit["claims"], seed, key, "claim")
         packet = {
             "rubric_version": RUBRIC_VERSION,
             "company_alias": _alias(seed, "company", unit["company"]),
             "run_alias": _alias(seed, "input", key),
             "section": SECTIONS.get(unit["channel"], unit["channel"]),
-            "themes": sorted(unit["themes"], key=lambda item: _alias(seed, key, "theme", item["id"])),
-            "claims": sorted(unit["claims"], key=lambda item: _alias(seed, key, "claim", item["id"])),
+            "themes": themes,
+            "claims": claims,
             "output_schema": OUTPUT_SCHEMA,
         }
         packet_sha256 = digest(packet)
         require(packet_sha256 not in crosswalk, "duplicate blinded Tier B packet")
-        crosswalk[packet_sha256] = key
+        crosswalk[packet_sha256] = PacketBinding(key, theme_ids, claim_ids)
         out.append(packet)
     return out, crosswalk
 
@@ -162,11 +180,22 @@ def import_judge(review, packets, crosswalk, configuration, judge_slot):
     for entry in review["entries"]:
         fields(entry, "packet_sha256 attempts")
         key = entry["packet_sha256"]
-        require(is_digest(key) and key in packet_map and crosswalk[key] not in results,
+        require(is_digest(key) and key in packet_map and key in crosswalk and crosswalk[key].unit_id not in results,
                 "unknown or duplicate Tier B attempted packet")
+        binding = crosswalk[key]
         valid, metadata = _check_attempts(entry["attempts"], packet_map[key], judge, configuration)
-        results[crosswalk[key]] = {"decision": valid, "attempts": metadata}
-    require(results.keys() == set(crosswalk.values()), "Tier B judge receipts omit packets")
+        if valid is not None:
+            # Only validated wire IDs can reach the private stable-ID crosswalk.
+            valid = {
+                "decisions": [
+                    {**row, "theme_id": binding.theme_ids[row["theme_id"]],
+                     "claim_id": binding.claim_ids[row["claim_id"]] if row["claim_id"] is not None else None}
+                    for row in valid["decisions"]
+                ],
+                "unmatched_claim_ids": [binding.claim_ids[alias] for alias in valid["unmatched_claim_ids"]],
+            }
+        results[binding.unit_id] = {"decision": valid, "attempts": metadata}
+    require(results.keys() == {binding.unit_id for binding in crosswalk.values()}, "Tier B judge receipts omit packets")
     return results
 
 

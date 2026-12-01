@@ -66,7 +66,7 @@ def _sample_item(kind, company, theme, scope, category):
             "theme_id": theme, "scope_id": scope, "category": category}
 
 
-def verify_human(record, sample, expanded_sample, consensus, scope, sample_sha256, *, cohort, human_cohort, units):
+def verify_human(record, sample, expanded_sample, consensus, scope, sample_sha256, *, cohort, human_cohort, claim_aliases):
     """Validate append-only external adjudications and the required expansion."""
     fields(record, "version reviewer session sample_sha256 systematic_defect expansion_cohort decisions")
     require(record["version"] == "tier-b-human-review-v1" and record["sample_sha256"] == sample_sha256
@@ -101,10 +101,11 @@ def verify_human(record, sample, expanded_sample, consensus, scope, sample_sha25
             actual = machine["decision"]
             choices = MATCH_OUTCOMES
             if observed["decision"] == "Match":
-                valid = {row["id"] for row in units[item["scope_id"]]["claims"]}
+                aliases = claim_aliases[item["scope_id"]]
+                require(is_digest(claim) and claim in aliases, "unknown Tier B human claim alias")
+                claim = aliases[claim]
                 edge = (item["scope_id"], claim)
-                require(is_digest(claim) and claim in valid and edge not in assignments,
-                        "invalid Tier B human match assignment")
+                require(edge not in assignments, "invalid Tier B human match assignment")
                 assignments.add(edge)
             else:
                 require(claim is None, "unassigned Tier B human decision must have a null claim ID")

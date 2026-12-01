@@ -99,11 +99,12 @@ def index_documents(conn, row) -> dict:
             "prompt_sha256": matches[0]["prompt_sha256"], "documents": matches[0]["documents"]}
 
 
-def resolve_claims(conn, selected, expected: str | None = None) -> dict:
+def resolve_claims(conn, selected) -> dict:
     """Mirror production's first-claims resolution and attest the full reuse chain."""
     row = selected
     seen = set()
     lineage = []
+    stale_at_snapshot = {}
     anchor = None
     while row is not None:
         run_id = row["run_id"]
@@ -111,9 +112,10 @@ def resolve_claims(conn, selected, expected: str | None = None) -> dict:
         seen.add(run_id)
         require(row["cache_key"] == selected["cache_key"] and is_digest(row["cache_key"])
                 and (row["model"], row["prompt_version"]) == (selected["model"], selected["prompt_version"])
-                and row["claim_coverage"] == 1.0 and row["stale_analysis"] == 0,
+                and row["claim_coverage"] == 1.0,
                 "invalid Tier B AI cache lineage")
         lineage.append(run_id)
+        stale_at_snapshot[run_id] = bool(row["stale_analysis"])
         count = conn.execute(
             "SELECT count(*) FROM analysis_claims WHERE run_id = ? AND ticker = ? AND analysis_type = ?",
             (run_id, row["ticker"], row["analysis_type"]),
@@ -127,19 +129,27 @@ def resolve_claims(conn, selected, expected: str | None = None) -> dict:
             (row["reused_from_run_id"], row["ticker"], row["analysis_type"]),
         ).fetchone()
         require(row is not None, "missing Tier B AI cache source")
-    require(anchor is not None and (expected is None or anchor == expected), "unbound Tier B claim run")
+    require(anchor is not None, "unbound Tier B claim run")
     request = index_documents(conn, row)
     return {"analysis_run_id": selected["run_id"], "claims_run_id": anchor, "reuse_chain": lineage,
-            "cache_key": selected["cache_key"], "model": selected["model"], "protocol": selected["prompt_version"],
+            "stale_at_snapshot": stale_at_snapshot, "cache_key": selected["cache_key"],
+            "model": selected["model"], "protocol": selected["prompt_version"],
             **request}
 
 
-def _selected_analysis(conn, company, analysis_type, cutoff):
+def _selected_analysis(conn, company, analysis_type, start, finish, committee_run_id, verdict_time):
     rows = conn.execute(
         f"SELECT {ANALYSIS_COLUMNS} FROM ai_analysis WHERE ticker = ? AND analysis_type = ?",
         (company, analysis_type),
     )
-    eligible = [(timestamp(row["created_at"]), row) for row in rows if timestamp(row["created_at"]) <= cutoff]
+    eligible = []
+    cutoff = verdict_time or start
+    for row in rows:
+        created = timestamp(row["created_at"])
+        same_run = (verdict_time is None and row["run_id"] == committee_run_id
+                    and (finish is None or created <= finish))
+        if created <= cutoff or same_run:
+            eligible.append((created, row))
     eligible.sort(key=lambda pair: pair[0], reverse=True)
     require(len(eligible) < 2 or eligible[0][0] != eligible[1][0], "ambiguous historical Tier B AI analysis")
     return eligible[0][1] if eligible else None
@@ -186,8 +196,12 @@ def index_run(db, name, cohort, runs=None) -> dict:
         _check_run(db, run_id, stage)
     conn = db.conn
     validate_evidence_schema(conn)
-    start = conn.execute("SELECT started_at FROM pipeline_runs WHERE run_id = ?", (runs["committee"],)).fetchone()
-    run_cutoff = timestamp(start[0])
+    run_times = conn.execute(
+        "SELECT started_at, completed_at FROM pipeline_runs WHERE run_id = ?", (runs["committee"],)
+    ).fetchone()
+    start = timestamp(run_times["started_at"])
+    finish = timestamp(run_times["completed_at"]) if run_times["completed_at"] is not None else None
+    require(finish is None or finish >= start, "invalid Tier B committee run time range")
     requested = set(cohort)
     companies = {}
     for row in conn.execute("SELECT ticker FROM companies"):
@@ -200,12 +214,13 @@ def index_run(db, name, cohort, runs=None) -> dict:
     for company in cohort:
         raw_ticker = companies.get(company)
         verdict = _committee_row(conn, runs["committee"], raw_ticker)
-        claims = {}
-        cut_off = run_cutoff
+        verdict_time = None
         committee = {"abstention": "missing_verdict"}
         if verdict is not None:
             try:
-                cut_off = timestamp(verdict["created_at"])
+                recorded = timestamp(verdict["created_at"])
+                require(recorded >= start, "Tier B verdict predates its run")
+                verdict_time = recorded
                 claims = fields(decode_json(verdict["ai_claims_run_ids"].encode())
                                 if nonempty(verdict["ai_claims_run_ids"]) else None, " ".join(ANALYSIS_TYPES))
                 require(all(nonempty(run_id) for run_id in claims.values()), "invalid Tier B committee claim run")
@@ -218,15 +233,16 @@ def index_run(db, name, cohort, runs=None) -> dict:
         ai = {}
         for analysis_type in ANALYSIS_TYPES:
             try:
-                selected = _selected_analysis(conn, raw_ticker, analysis_type, cut_off)
+                selected = _selected_analysis(conn, raw_ticker, analysis_type, start, finish, runs["committee"], verdict_time)
                 if selected is None:
                     ai[analysis_type] = {"abstention": "missing_analysis"}
                 else:
-                    ai[analysis_type] = resolve_claims(conn, selected, claims.get(analysis_type))
+                    ai[analysis_type] = resolve_claims(conn, selected)
             except TierBError:
                 ai[analysis_type] = {"abstention": "invalid_analysis_provenance"}
         if "abstention" not in committee:
-            if any("abstention" in row for row in ai.values()):
+            if any(row.get("claims_run_id") != committee["claims_run_ids"][analysis_type]
+                   for analysis_type, row in ai.items()):
                 committee = {"abstention": "unbound_committee_analysis"}
             elif db.can_recompute_committee_bundle():
                 cache_keys = {analysis_type: row["cache_key"] for analysis_type, row in ai.items()}

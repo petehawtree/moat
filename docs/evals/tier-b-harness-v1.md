@@ -118,6 +118,9 @@ python scripts/run_tier_b_v1.py judge-exchange --input "$TIER_B/ready-manifest.j
 
 Keep the exchange lists with the operator. Give each judge the checksummed
 prompt and one packet at a time from its own list, in the exported order.
+Theme and claim IDs in the exchange are keyed per packet and judge. Return
+the IDs from the assigned exchange. The harness validates those aliases
+and resolves them to private stable IDs before reconciliation.
 Judges must be fresh sessions whose participants have seen neither the
 accepted mechanical results nor earlier Tier B work. The harness imports
 receipts from those sessions. A receipt contains `version`
@@ -146,8 +149,8 @@ canonical eight-company expansion file. The human record contains `version`
 (`tier-b-human-review-v1`), `reviewer`, `session`, `sample_sha256`,
 `systematic_defect` (boolean), `expansion_cohort` (sorted list, empty when
 absent), and `decisions`. Each decision contains the exported `id`,
-`decision`, `reason`, and `claim_id`. The claim ID is required for a
-human Match and null for all other decisions. The harness checks the expansion
+`decision`, `reason`, and `claim_id`. For a human Match, use the claim alias
+shown in the audit packet. Use null for all other decisions. The harness checks the expansion
 trigger against the initial audited consensus decisions. The machine record
 is retained alongside human corrections.
 
@@ -167,11 +170,14 @@ same bytes is safe. A changed freeze requires a separate private execution.
   assignment can serve different source denominators when historical packets
   used different filings. A missing evidence binding yields an explicit
   unbound case and requires `source_unclear`.
-- AI requests resolve from the persisted committee claim run when available,
-  checked against the analysis row in effect at the verdict timestamp. For
-  a missing verdict, the committee run's start time is the analysis cutoff.
-  The AI reuse chain points to the request frame. Filing provenance includes
-  all bound documents, including sections with no citation.
+- AI analysis is selected as of the bound verdict timestamp when usable. With
+  a missing verdict, analysis from before the run started and from the
+  evaluated run itself is eligible. Same-run rows are bounded by the
+  completion time when available. The committee's persisted claim runs must
+  agree with the selected AI lineage for its persona packets to be eligible.
+- The AI reuse chain points to the request frame. Filing provenance includes
+  all bound documents, including sections with no citation. Snapshot
+  staleness flags are retained privately as provenance.
 - The single moat assignment covers both narrative and assigned-source themes.
   The source submetric and narrative recall have separate denominators.
   Explicitly ruled-out sources are used in a diagnostic packet. A
@@ -182,6 +188,10 @@ same bytes is safe. A changed freeze requires a separate private execution.
   skips common abbreviations and dotted initials, and strips list markers and
   reference tags. A statement ID binds the original statement hash, order,
   company, run and channel.
+- One- and two-character ticker symbols are redacted in explicit ticker
+  contexts. Single-word company name variants use case-sensitive matching.
+  Restricted text, invalid claim provenance, and inconsistent cached
+  statement text cause the affected packet to abstain.
 - Audit sampling ranks unique eligible decisions using the frozen seed and
   rounds 10% up to a whole decision. The private sample is persisted before
   any aggregate is computed. Reports require a hash-bound human record.

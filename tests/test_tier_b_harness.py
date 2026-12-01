@@ -16,13 +16,15 @@ from moat.evals.constants import RUN_IDS
 from moat.evals.database import ImmutableDatabase
 from moat.evals.manifest import build_manifest as mechanical_manifest
 from moat.evals.tier_b import cli
-from moat.evals.tier_b.benchmark import cohort_file, inventory, normalize_record
+from moat.evals.tier_b.benchmark import VERSION as PROFILE_VERSION, cohort_file, inventory, normalize_record
 from moat.evals.tier_b.contracts import RUNS
-from moat.evals.tier_b.contracts import CHANNELS, TierBError, decode_json, digest, read_json
+from moat.evals.tier_b.contracts import CHANNELS, TierBError, decode_json, digest, identifier, read_json
 from moat.evals.tier_b.evidence import NO_EVIDENCE, index_documents, index_run
-from moat.evals.tier_b.judging import REASONS, _check_attempts, blind_exchange, reconcile, validate_output
+from moat.evals.tier_b.judging import REASONS, _check_attempts, blind_exchange, import_judge, reconcile, validate_output
 from moat.evals.tier_b.manifest import build_manifest, file_hash, support_ref, validate_manifest
-from moat.evals.tier_b.packets import blind_text, build_packets, packet_plan, redactions, split_thesis, validate_packets
+from moat.evals.tier_b.packets import (
+    SEGMENTATION_VERSION, blind_text, build_packets, packet_plan, redactions, split_thesis, validate_packets,
+)
 from moat.evals.tier_b.report import aggregate, audit_sample, company_rows, public_report, verify_human
 from moat.evals.tier_b.reviews import source_consensus
 from moat.evals.tier_b.workflow import execute, prepare, verify_review_freeze, write_once
@@ -152,6 +154,8 @@ def _add_tier_b_tables(path, run):
         "INSERT INTO committee_verdicts (run_id,ticker,bear_analyst_view,quality_analyst_view,investment_thesis,"
         "cache_key,created_at) VALUES ('prior-committee','AAA',?,?,?,?,?)", (bear, quality, thesis, committee_cache, START),
     )
+    if run == "candidate":
+        conn.execute("ALTER TABLE ai_analysis DROP COLUMN citations")
     conn.commit()
     conn.close()
     path.chmod(0o444)
@@ -308,6 +312,10 @@ def test_synthetic_end_to_end_respects_order_and_roles(synthetic_tier_b):
     cases = read_json(private / "human-input.json")
     assert all("category" not in case and "decision" not in case for case in cases)
     sample = read_json(private / "sample.json")
+    stable = {item["id"]: item["theme_id"] for item in sample["decisions"]}
+    for case in (item for item in cases if item["kind"] == "match"):
+        assert case["theme_id"] in {item["id"] for item in case["packet"]["themes"]}
+        assert case["theme_id"] != stable[case["id"]]
     consensus = read_json(private / "consensus.json")["units"]
     scope = {(row["theme_id"], row["bundle_id"]): row["decision"]
              for row in read_json(private / "scope-consensus.json")["decisions"]}
@@ -468,11 +476,16 @@ def test_blinding_is_deterministic_and_independent():
     first, first_keys = blind_exchange(units, "1" * 64)
     second, second_keys = blind_exchange(units, "2" * 64)
     assert (first, first_keys) == blind_exchange(dict(reversed(list(units.items()))), "1" * 64)
-    assert set(first_keys.values()) == set(second_keys.values()) == set(units)
-    assert list(first_keys.values()) != list(second_keys.values())
-    same_unit = next(packet for packet in second if second_keys[digest(packet)] == first_keys[digest(first[0])])
-    assert first[0]["themes"] != same_unit["themes"]
-    assert first[0]["claims"] != same_unit["claims"]
+    first_order = [binding.unit_id for binding in first_keys.values()]
+    second_order = [binding.unit_id for binding in second_keys.values()]
+    assert set(first_order) == set(second_order) == set(units)
+    assert first_order != second_order
+    left = first_keys[digest(first[0])]
+    same_unit = next(packet for packet in second if second_keys[digest(packet)].unit_id == left.unit_id)
+    right = second_keys[digest(same_unit)]
+    assert list(left.theme_ids.values()) != list(right.theme_ids.values())
+    assert list(left.claim_ids.values()) != list(right.claim_ids.values())
+    assert not (left.theme_ids.keys() & right.theme_ids.keys() or left.claim_ids.keys() & right.claim_ids.keys())
     assert first[0]["company_alias"] != same_unit["company_alias"]
     assert first[0]["run_alias"] != same_unit["run_alias"]
 
@@ -717,22 +730,265 @@ def test_as_of_binding_uses_historical_ai_instead_of_current(synthetic_tier_b):
 
 def test_human_expansion_preserves_machine_records():
     link, consensus, scope = _scoring_example()
-    units = {"one": {"claims": [{"id": digest("synthetic human match")}]}}
+    alias = digest("synthetic review alias")
+    claim_aliases = {"one": {alias: digest("synthetic human match")}}
     sample = audit_sample([link], consensus, scope, ["AAA"], "3" * 64)
     match_by_id = {row["theme_id"]: row["decision"] for row in consensus["one"]["decisions"]}
     observed = []
     for item in sample["decisions"]:
         decision = scope[(item["theme_id"], item["scope_id"])] if item["kind"] == "source_scope" else match_by_id[item["theme_id"]]
         observed.append({"id": item["id"], "decision": decision, "reason": "synthetic",
-                         "claim_id": units["one"]["claims"][0]["id"] if decision == "Match" else None})
+                         "claim_id": alias if decision == "Match" else None})
     record = {"version": "tier-b-human-review-v1", "reviewer": "synthetic", "session": "human-synthetic",
               "sample_sha256": PROMPT_HASH, "systematic_defect": True, "expansion_cohort": [], "decisions": observed}
     with pytest.raises(TierBError, match="expansion"):
         verify_human(record, sample, sample, consensus, scope, PROMPT_HASH,
-                     cohort=COHORT, human_cohort=("AAA",), units=units)
+                     cohort=COHORT, human_cohort=("AAA",), claim_aliases=claim_aliases)
     record["expansion_cohort"] = list(COHORT[1:9])
     baseline = deepcopy(consensus)
     audited = verify_human(record, sample, sample, consensus, scope, PROMPT_HASH,
-                           cohort=COHORT, human_cohort=("AAA",), units=units)
+                           cohort=COHORT, human_cohort=("AAA",), claim_aliases=claim_aliases)
     assert audited["expanded"] and audited["counts"]["match"]["audited"] == 3
     assert consensus == baseline
+    match = next(item for item in observed if item["decision"] == "Match")
+    match["claim_id"] = digest("synthetic human match")
+    with pytest.raises(TierBError, match="unknown Tier B human claim alias"):
+        verify_human(record, sample, sample, consensus, scope, PROMPT_HASH,
+                     cohort=COHORT, human_cohort=("AAA",), claim_aliases=claim_aliases)
+
+
+def test_exchange_ids_are_opaque_to_public_cohort_and_run_inputs():
+    text = "Repeat demand rises."
+    item = "synthetic-1"
+    stable_claim = identifier([SEGMENTATION_VERSION, COHORT[0], RUN_IDS["candidate"]["committee"], "bear", 2, digest(text)])
+    stable_theme = identifier([PROFILE_VERSION, COHORT[0], "bear", item])
+    unit = {"company": COHORT[0], "channel": "bear",
+            "claims": [{"id": stable_claim, "text": text}], "themes": [{"id": stable_theme, "text": text}]}
+    output, bindings = blind_exchange({digest("synthetic packet"): unit}, "1" * 64)
+    packet = output[0]
+    guessed_claims = {
+        identifier([SEGMENTATION_VERSION, company, runs["committee"], "bear", order, digest(text)])
+        for company, runs, order in itertools.product(COHORT, RUN_IDS.values(), range(1, 9))
+    }
+    guessed_themes = {identifier([PROFILE_VERSION, company, "bear", item]) for company in COHORT}
+    assert stable_claim in guessed_claims and stable_theme in guessed_themes
+    assert packet["claims"][0]["id"] not in guessed_claims
+    assert packet["themes"][0]["id"] not in guessed_themes
+    binding = bindings[digest(packet)]
+    assert binding.claim_ids == {packet["claims"][0]["id"]: stable_claim}
+    assert binding.theme_ids == {packet["themes"][0]["id"]: stable_theme}
+
+
+def test_independent_ids_translate_match_contradiction_and_unmatched_for_consensus():
+    unit_id = digest("match unit")
+    matched_claim, opposing_claim = digest("match claim"), digest("opposing claim")
+    matched_theme, opposed_theme = digest("match theme"), digest("opposed theme")
+    units = {unit_id: {"company": "AAA", "channel": "moat",
+                       "themes": [{"id": key, "text": "Theme"} for key in (matched_theme, opposed_theme)],
+                       "claims": [{"id": key, "text": "Claim"} for key in (matched_claim, opposing_claim)]}}
+    configuration = {**_judge_config(), "prompt": {"sha256": PROMPT_HASH}}
+    imported = []
+    for slot, judge in configuration["sessions"].items():
+        packets, crosswalk = blind_exchange(units, configuration["shuffle_seeds"][slot])
+        packet = packets[0]
+        packet_hash = digest(packet)
+        aliases = crosswalk[packet_hash]
+        themes = {stable: alias for alias, stable in aliases.theme_ids.items()}
+        claims = {stable: alias for alias, stable in aliases.claim_ids.items()}
+        wire = {"decisions": [
+            {"theme_id": themes[matched_theme], "claim_id": claims[matched_claim],
+             "decision": "Match", "reason": "equivalent_wording"},
+            {"theme_id": themes[opposed_theme], "claim_id": claims[opposing_claim],
+             "decision": "No match", "reason": "contradicts_benchmark_theme"},
+        ], "unmatched_claim_ids": [claims[opposing_claim]]}
+        bad_wire = deepcopy(wire)
+        bad_wire["decisions"][0]["theme_id"] = matched_theme
+        receipt = {"version": "tier-b-judge-receipts-v1", "judge_slot": slot, **judge, "entries": [
+            {"packet_sha256": packet_hash, "attempts": [
+                _attempt(packet, judge, PROMPT_HASH, 1, "schema_invalid", json.dumps(bad_wire)),
+                _attempt(packet, judge, PROMPT_HASH, 2, "valid", json.dumps(wire)),
+            ]}
+        ]}
+        result = import_judge(receipt, packets, crosswalk, configuration, slot)
+        assert [attempt["outcome"] for attempt in result[unit_id]["attempts"]] == ["schema_invalid", "valid"]
+        imported.append(result)
+    merged = reconcile(*imported)[unit_id]
+    decisions = {row["theme_id"]: row for row in merged["decisions"]}
+    assert decisions[matched_theme]["decision"] == "Match"
+    assert decisions[matched_theme]["claim_id"] == matched_claim
+    assert decisions[opposed_theme]["contradictions"] == [opposing_claim, opposing_claim]
+    assert merged["unmatched_claim_ids"] == [opposing_claim]
+
+
+def test_redaction_preserves_ordinary_words_and_masks_contextual_short_tickers():
+    patterns = redactions({"A": ["Agilent Technologies, Inc."], "IT": ["Synthetic Two"],
+                           "TGT": ["Target Corporation"], "ZZZ": ["Synthetic ZZZ"]})
+    text = "A new product lifts the price target. IT spending may rise."
+    assert blind_text(text, "ZZZ", patterns) == text
+    assert blind_text("A new product lifts the price target for ZZZ.", "ZZZ", patterns) == (
+        "A new product lifts the price target for [company]."
+    )
+    assert blind_text("Target Corporation met Target's goals. NYSE: A. ticker:IT, $A.", "ZZZ", patterns) == (
+        "[other company] met [other company]'s goals. [other company]. [other company], [other company]."
+    )
+
+
+def test_snapshot_staleness_is_private_metadata_not_a_historical_gate(synthetic_tier_b):
+    config, _, _ = synthetic_tier_b
+    db_path = Path(config["baseline_db"])
+    db_path.chmod(0o644)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE ai_analysis SET stale_analysis = 1 WHERE run_id = 'reused-2'")
+    db_path.chmod(0o444)
+    with ImmutableDatabase(db_path, "baseline-v1") as db:
+        index = index_run(db, "baseline", COHORT)
+        packets = build_packets(db.conn, index, redactions(NAMES))
+    ai = index["companies"]["AAA"]["analysis"]["moat"]
+    assert ai["analysis_run_id"] == "reused-2"
+    assert ai["stale_at_snapshot"] == {"reused-2": True, "reused-1": False, "root": False}
+    assert "abstention" not in index["companies"]["AAA"]["committee"]
+    assert packets["companies"]["AAA"]["bear"]["claims"]
+
+
+@pytest.mark.parametrize(("update", "expected"), [
+    ("UPDATE committee_verdicts SET quality_run_id = 'bad-quality' WHERE reused_from_run_id IS NOT NULL",
+     "invalid_committee_provenance"),
+    ("UPDATE committee_verdicts SET reused_from_run_id = run_id WHERE reused_from_run_id IS NOT NULL",
+     "invalid_committee_provenance"),
+    ("UPDATE committee_verdicts SET cache_key = :different_key", "invalid_committee_cache_bundle"),
+    ("UPDATE committee_verdicts SET ai_claims_run_ids = :wrong_claims WHERE reused_from_run_id IS NOT NULL",
+     "unbound_committee_analysis"),
+])
+def test_committee_provenance_abstentions_preserve_independent_ai(synthetic_tier_b, update, expected):
+    config, _, _ = synthetic_tier_b
+    db_path = Path(config["baseline_db"])
+    db_path.chmod(0o644)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(update, {"different_key": "e" * 64,
+                             "wrong_claims": json.dumps(dict.fromkeys(("moat", "management", "risk", "business_quality"),
+                                                                      "different-claim-run"))})
+    db_path.chmod(0o444)
+    with ImmutableDatabase(db_path, "baseline-v1") as db:
+        index = index_run(db, "baseline", COHORT)
+        packets = build_packets(db.conn, index, redactions(NAMES))
+    candidate = packets["companies"]["AAA"]
+    assert all(candidate[channel]["abstention"] == expected for channel in ("bear", "management_quality", "bull_thesis"))
+    assert candidate["moat"]["claims"] and candidate["moat"]["lineage"]["claims_run_id"] == "root"
+
+
+@pytest.mark.parametrize(("update", "expected"), [
+    ("UPDATE committee_verdicts SET investment_thesis = 'Overall score: 90/100 — synthetic'", "restricted_text"),
+    ("UPDATE committee_verdicts SET investment_thesis = NULL", "missing_statement_text"),
+    ("UPDATE committee_verdicts SET investment_thesis = 'Source differs.' WHERE run_id = 'prior-committee'",
+     "invalid_statement_provenance"),
+])
+def test_bad_thesis_abstains_without_suppressing_other_channels(synthetic_tier_b, update, expected):
+    config, _, _ = synthetic_tier_b
+    db_path = Path(config["candidate_db"])
+    db_path.chmod(0o644)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(update)
+        _add_bbb_ai(conn, RUN_IDS["candidate"]["committee"], combined=False)
+    db_path.chmod(0o444)
+    with ImmutableDatabase(db_path, "candidate-v1") as db:
+        evidence = index_run(db, "candidate", COHORT)
+        packets = build_packets(db.conn, evidence, redactions(NAMES))
+        validate_packets(packets, evidence, COHORT)
+    company = packets["companies"]["AAA"]
+    assert company["bull_thesis"]["abstention"] == expected
+    assert company["bull_thesis"]["bundle_id"] != NO_EVIDENCE
+    assert all(company[channel]["claims"] for channel in ("bear", "management_quality", "moat", "bull"))
+    assert packets["companies"]["BBB"]["moat"]["claims"]
+
+
+@pytest.mark.parametrize("update", [
+    "DELETE FROM citations WHERE claim_id IN (SELECT claim_id FROM analysis_claims WHERE analysis_type = 'moat')",
+    "UPDATE ai_analysis SET content = 'Different content.' WHERE analysis_type = 'moat' AND run_id = 'reused-2'",
+])
+def test_bad_ai_claim_packet_abstains_without_aborting_other_channels(synthetic_tier_b, update):
+    config, _, _ = synthetic_tier_b
+    db_path = Path(config["baseline_db"])
+    db_path.chmod(0o644)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(update)
+    db_path.chmod(0o444)
+    with ImmutableDatabase(db_path, "baseline-v1") as db:
+        evidence = index_run(db, "baseline", COHORT)
+        packets = build_packets(db.conn, evidence, redactions(NAMES))
+        validate_packets(packets, evidence, COHORT)
+    company = packets["companies"]["AAA"]
+    assert all(company[channel]["abstention"] == "invalid_claim_provenance"
+               for channel in ("moat", "moat_sources", "moat_contradictions"))
+    assert all(company[channel]["claims"] for channel in ("risk", "management", "bear", "bull_thesis"))
+
+
+def _add_bbb_ai(conn, committee_run, combined):
+    conn.execute(
+        "INSERT INTO filings (accession_number,ticker,form_type,filing_date,period_of_report,document_url,retrieved_at) "
+        "SELECT 'filing-bbb', 'BBB', form_type, filing_date, period_of_report, document_url, retrieved_at "
+        "FROM filings WHERE accession_number='filing-old'"
+    )
+    conn.execute(
+        "INSERT INTO filing_documents (filing_document_id,accession_number,section_id,norm_version,doc_sha256,"
+        "char_length,extraction_method,section_confidence,local_path,created_at) "
+        "SELECT filing_document_id + 3,'filing-bbb',section_id,norm_version,doc_sha256,char_length,extraction_method,"
+        "section_confidence,local_path,created_at FROM filing_documents WHERE filing_document_id IN (1,2)"
+    )
+    source_text = "Synthetic BBB has repeat demand."
+    conn.execute(
+        "INSERT INTO ai_analysis (run_id,ticker,analysis_type,content,model,prompt_version,cache_key,"
+        "claim_coverage,created_at) SELECT 'bbb-original','BBB',analysis_type,?,model,prompt_version,cache_key,1,? "
+        "FROM ai_analysis WHERE ticker='AAA' AND run_id='root' AND analysis_type='moat'",
+        (f"CLAIM: {source_text}", START),
+    )
+    inserted = conn.execute(
+        "INSERT INTO analysis_claims (run_id,ticker,analysis_type,claim_order,claim_text,assertion_status) "
+        "VALUES('bbb-original','BBB','moat',1,?,'asserted')", (source_text,),
+    )
+    conn.execute(
+        "INSERT INTO citations (claim_id,accession_number,section_id,doc_sha256,norm_version,start_char,end_char,"
+        "quote,quote_sha256,prefix,suffix,created_at) SELECT ?,'filing-bbb',section_id,doc_sha256,norm_version,"
+        "0,1,'x',?,'','',? FROM filing_documents WHERE filing_document_id=4",
+        (inserted.lastrowid, digest("x"), START),
+    )
+    conn.execute(
+        "INSERT INTO analysis_attempts (run_id,ticker,accession_number,model_id,prompt_sha256,protocol_version,"
+        "document_map,outcome,created_at) SELECT 'bbb-original','BBB','filing-bbb',model_id,prompt_sha256,protocol_version,"
+        "'{\"0\":4,\"1\":5}','persisted',? FROM analysis_attempts WHERE run_id='root'",
+        (START,),
+    )
+    copies = [("bbb-copy", "2026-01-01T00:01:50Z")]
+    if combined:
+        copies.extend(((committee_run, "2026-01-01T00:02:10Z"), ("other-ai", "2026-01-01T00:02:20Z")))
+    for run_id, created_at in copies:
+        conn.execute(
+            "INSERT INTO ai_analysis (run_id,ticker,analysis_type,content,model,prompt_version,cache_key,"
+            "reused_from_run_id,claim_coverage,created_at) SELECT ?,ticker,analysis_type,content,model,prompt_version,"
+            "cache_key,run_id,1,? FROM ai_analysis WHERE run_id='bbb-original'", (run_id, created_at),
+        )
+        conn.execute(
+            "INSERT INTO analysis_attempts (run_id,ticker,accession_number,model_id,prompt_sha256,protocol_version,"
+            "document_map,outcome,created_at) SELECT ?,ticker,accession_number,model_id,prompt_sha256,protocol_version,"
+            "'{}','persisted',? FROM analysis_attempts WHERE run_id='bbb-original'", (run_id, created_at),
+        )
+
+
+@pytest.mark.parametrize("combined", (False, True))
+def test_missing_verdict_preserves_ai_from_production_shaped_cache(synthetic_tier_b, combined):
+    config, _, _ = synthetic_tier_b
+    db_path = Path(config["candidate_db"])
+    committee_run = RUN_IDS["candidate"]["committee"]
+    db_path.chmod(0o644)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE pipeline_runs SET completed_at = ? WHERE run_id = ?", (FINISH, committee_run))
+        _add_bbb_ai(conn, committee_run, combined)
+    db_path.chmod(0o444)
+    with ImmutableDatabase(db_path, "candidate-v1") as db:
+        evidence = index_run(db, "candidate", COHORT)
+        packets = build_packets(db.conn, evidence, redactions(NAMES))
+    company = packets["companies"]["BBB"]
+    assert company["bear"]["abstention"] == "missing_verdict"
+    assert company["moat"]["claims"][0]["text"] == "[company] has repeat demand."
+    ai = company["moat"]["lineage"]
+    assert ai["reuse_chain"] == [committee_run if combined else "bbb-copy", "bbb-original"]
+    assert [doc["filing_document_id"] for doc in ai["documents"]] == [4, 5]

@@ -230,7 +230,8 @@ def _attempt(packet, judge, prompt, index, outcome, response):
             "request_id": f"synthetic-{index}", "response": response}
 
 
-def test_synthetic_end_to_end_respects_order_and_roles(synthetic_tier_b):
+@pytest.fixture
+def scoped_packet_setup(synthetic_tier_b):
     config, artifacts, private, data, previous = _prepare(synthetic_tier_b)
     execute("review-documents", data, REPO_ROOT)
     assert set(read_json(private / "review-filings.json").values()) == {"first section", "second section"}
@@ -276,6 +277,31 @@ def test_synthetic_end_to_end_respects_order_and_roles(synthetic_tier_b):
     verify_review_freeze(data, REPO_ROOT)
     execute("packets", data, REPO_ROOT)
     artifacts.update({f"packet_{run}": str(private / f"packet-{run}.json") for run in RUNS})
+    return config, artifacts, private, previous
+
+
+@pytest.mark.parametrize("edit", ("abstention", "claim_text"))
+def test_judge_exchange_rejects_packet_edits_bound_by_ready_manifest(scoped_packet_setup, edit):
+    config, artifacts, private, previous = scoped_packet_setup
+    path = Path(artifacts["packet_baseline"])
+    packets = read_json(path)
+    sections = packets["companies"]["AAA"]
+    original = sections["bull_thesis"]
+    if edit == "abstention":
+        sections["bull_thesis"] = {"bundle_id": original["bundle_id"], "abstention": "restricted_text"}
+    else:
+        original["claims"][0]["text"] = "Edited synthetic claim."
+    path.write_text(json.dumps(packets), encoding="utf-8")
+
+    ready, _ = _freeze(config, artifacts, private, "ready", previous, _judge_config())
+    assert ready["artifacts"]["packet_baseline"]["sha256"] == file_hash(path)
+    with pytest.raises(TierBError, match="packet content differs from immutable snapshot"):
+        execute("judge-exchange", ready, REPO_ROOT, "judge_1")
+    assert not (private / "judge-1-exchange.json").exists()
+
+
+def test_synthetic_end_to_end_respects_order_and_roles(scoped_packet_setup):
+    config, artifacts, private, previous = scoped_packet_setup
     judging = _judge_config()
     data, previous = _freeze(config, artifacts, private, "ready", previous, judging)
     with pytest.raises(TierBError, match="out of phase"):

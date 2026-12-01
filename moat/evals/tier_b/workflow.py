@@ -177,6 +177,18 @@ def _names(data, cohort):
     return names
 
 
+def _snapshot_packets(data, cohort, indexes):
+    verified = _make_evidence(data["run_sets"], cohort)
+    require(digest(verified) == digest(indexes),
+            "Tier B evidence lineage differs from immutable snapshot")
+    patterns = redactions(_names(data, cohort))
+    packets = {}
+    for run in RUNS:
+        with _open_run(data["run_sets"][run]["database"]) as db:
+            packets[run] = build_packets(db.conn, verified[run], patterns)
+    return packets
+
+
 def _human_cases(sample, exchange, crosswalk, themes, indexes):
     packets = {}
     for packet in exchange:
@@ -221,14 +233,16 @@ def execute(action, data, repo, extra=None):
 
     indexes = {run: bound_json(artifacts[f"evidence_{run}"]) for run in RUNS}
     if action == "packets":
-        verified = _make_evidence(data["run_sets"], cohort)
-        require(verified == indexes, "Tier B evidence lineage differs from immutable snapshot")
-        patterns = redactions(_names(data, cohort))
-        for run in RUNS:
-            with _open_run(data["run_sets"][run]["database"]) as db:
-                packets = build_packets(db.conn, indexes[run], patterns)
-                output(f"packet-{run}.json", packets)
+        for run, packet in _snapshot_packets(data, cohort, indexes).items():
+            output(f"packet-{run}.json", packet)
         return
+
+    packets = {}
+    if action == "judge-exchange":
+        require(extra in ("judge_1", "judge_2"), "Tier B judge slot is required")
+        packets = {run: bound_json(artifacts[f"packet_{run}"]) for run in RUNS}
+        require(digest(packets) == digest(_snapshot_packets(data, cohort, indexes)),
+                "Tier B packet content differs from immutable snapshot")
 
     parents, source_inventory, benchmark_names = _frozen_theme_inputs(data, cohort, excluded)
     if action == "review-documents":
@@ -267,14 +281,13 @@ def execute(action, data, repo, extra=None):
     scope = {(row["theme_id"], row["bundle_id"]): row["decision"] for row in scope_consensus["decisions"]}
     names = _names(data, cohort)
     patterns = redactions({company: names[company] + benchmark_names[company] for company in cohort})
-    packets = {}
-    for run in RUNS:
-        packets[run] = bound_json(artifacts[f"packet_{run}"])
-        validate_packets(packets[run], indexes[run], cohort)
+    if not packets:
+        packets = {run: bound_json(artifacts[f"packet_{run}"]) for run in RUNS}
+    for run, packet in packets.items():
+        validate_packets(packet, indexes[run], cohort)
     units, links = packet_plan(packets, themes, patterns)
     configuration = data["judging"]
     if action == "judge-exchange":
-        require(extra in ("judge_1", "judge_2"), "Tier B judge slot is required")
         blinded, _ = blind_exchange(units, configuration["shuffle_seeds"][extra])
         output(f"{extra.replace('_', '-')}-exchange.json", blinded)
         return

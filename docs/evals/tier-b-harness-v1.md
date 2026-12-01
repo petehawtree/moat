@@ -118,6 +118,8 @@ python scripts/run_tier_b_v1.py judge-exchange --input "$TIER_B/ready-manifest.j
 
 Keep the exchange lists with the operator. Give each judge the checksummed
 prompt and one packet at a time from its own list, in the exported order.
+Before exporting a list, the harness rebuilds both private packets from the
+immutable snapshots and checks that they match the bound packet files.
 Theme and claim IDs in the exchange are keyed per packet and judge. Return
 the IDs from the assigned exchange. The harness validates those aliases
 and resolves them to private stable IDs before reconciliation.

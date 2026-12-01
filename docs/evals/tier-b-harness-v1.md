@@ -206,7 +206,9 @@ same bytes is safe. A changed freeze requires a separate private execution.
   all bound documents, including sections with no citation. The accession
   and section order must match the recorded request. Asserted citations
   are checked against verified normalized text, including quote text and
-  offsets. Reused committee prose binds the originating verdict's verified
+  offsets. Each reuse source must have been persisted by the time of its
+  copy. The request frame uses the original analysis's persisted timestamp.
+  Reused committee prose binds the originating verdict's verified
   claim runs and filing bundle. Snapshot staleness flags are retained as
   private provenance.
 - The single moat assignment covers both narrative and assigned-source themes.
@@ -221,15 +223,19 @@ same bytes is safe. A changed freeze requires a separate private execution.
   company, run and channel.
 - One- and two-character ticker symbols are redacted in explicit ticker
   contexts. Case variants of company aliases are masked using context.
-  Known run IDs are masked in themes and claims. Ambiguous identity and
+  Resolved historical run IDs and bound provenance hashes are masked in
+  themes and claims. Ambiguous identity and
   restricted text cause the affected packet to abstain, as do invalid claim
   provenance and inconsistent cached statement text.
 - Audit sampling ranks unique eligible decisions using the frozen seed and
   rounds 10% up to a whole decision. Recorded unresolved decisions are all
-  included, even when the packet abstains from automated recall. The private
-  sample is persisted before any aggregate is computed.
+  included, even when the packet abstains from automated recall. Private
+  company summaries count one-sided unresolved decisions separately from
+  scored decisions. The private sample is persisted before any aggregate is
+  computed.
 - Public numeric figures use a connected family across runs and linked
   sections. The allowlist includes recall denominators, judge agreement and
   unresolved counts, source shares, and paired comparisons. A protected cell
-  suppresses its linked counts and rates. Unmatched claims have no precision
-  denominator.
+  suppresses its linked counts and rates. The same check covers counts that
+  can be recovered by subtracting totals across views and paired cohorts.
+  Unmatched claims have no precision denominator.

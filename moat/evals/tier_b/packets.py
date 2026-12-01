@@ -30,12 +30,16 @@ _RUN_IDENTITY = re.compile(
     "|".join(re.escape(run_id) for runs in RUN_IDS.values() for run_id in runs.values())
     + r"|\b(?:baseline|candidate)\s+(?:run|snapshot|committee)\b", re.I,
 )
+_PROVENANCE_FIELDS = {
+    "run_id", "analysis_run_id", "claims_run_id", "valuation_run_id", "quality_run_id", "accession_number",
+}
+_PROVENANCE_MAPS = {"runs", "claims_run_ids", "bundles"}
 _GENERIC_TARGET_LEFT = re.compile(r"\b(?:price|sale[s]?|revenue|margin|growth|inflation)\s+$", re.I)
 _GENERIC_TARGET_RIGHT = re.compile(r"^\s+(?:price|market|margin|audience|range|date|return|company)\b", re.I)
 _DETERMINER_LEFT = re.compile(r"\b(?:the|a|their|its)\s+$", re.I)
 _COMPANY_LEFT = re.compile(r"\b(?:shares of|stock of|retailer|issuer|company|ticker)\s+$", re.I)
 _COMPANY_RIGHT = re.compile(r"^(?:[’']s\b|\s+(?:reported|announced|operates|posted|acquired|said|plans)\b)", re.I)
-_IDENTITY_MARKER = re.compile(r"\[(?:run|company|other company)\]")
+_IDENTITY_MARKER = re.compile(r"\[(?:run|provenance|company|other company)\]")
 _ABBREVIATION = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|St|vs|approx|Inc|Corp|Ltd|Co|e\.g|i\.e)|(?:\b[A-Za-z]\.)+[A-Za-z])\.$", re.I)
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])[ \t]+(?=[\"“‘'(]*[A-Z0-9])")
 _PERSONA_TEXT_COLUMNS = {
@@ -69,12 +73,45 @@ def redactions(names: dict[str, list[str]]) -> tuple[tuple[str, re.Pattern, bool
     return tuple(patterns)
 
 
-def blind_text(text: str, company: str, patterns) -> str:
+def provenance_redactions(*bindings):
+    """Collect private IDs from the bound snapshots, resolved lineage, and packets."""
+    identifiers = set()
+
+    def collect(binding):
+        if isinstance(binding, dict):
+            for key, value in binding.items():
+                if key == "text":
+                    continue
+                if (key in _PROVENANCE_FIELDS and nonempty(value)) or is_digest(value):
+                    identifiers.add(value)
+                elif key in _PROVENANCE_MAPS and isinstance(value, dict):
+                    identifiers.update(item for item in value.values() if nonempty(item))
+                elif key == "reuse_chain" and isinstance(value, list):
+                    identifiers.update(item for item in value if nonempty(item))
+                else:
+                    collect(value)
+        elif isinstance(binding, (list, tuple)):
+            for item in binding:
+                collect(item)
+
+    collect(bindings)
+    expressions = []
+    for value in sorted(identifiers, key=lambda item: (-len(item), item)):
+        token = re.escape(value)
+        expressions.append(token if len(value) >= 8 else rf"(?<!\w){token}(?!\w)")
+    if expressions:
+        return re.compile(f"({_IDENTITY_MARKER.pattern})|" + "|".join(expressions), re.I)
+    return None
+
+
+def blind_text(text: str, company: str, patterns, provenance=None) -> str:
     require(nonempty(text), "empty Tier B packet text")
     sanitized = _REFS.sub("", text).strip()
     if _CONTROL.search(sanitized) or _PATH.search(sanitized) or "[refs:" in sanitized.lower():
         raise RestrictedPacketText("restricted metadata in Tier B packet text")
     sanitized = _RUN_IDENTITY.sub("[run]", sanitized)
+    if provenance is not None:
+        sanitized = provenance.sub(lambda match: match[1] or "[provenance]", sanitized)
     for owner, pattern, single_word in patterns:
         marker = "[company]" if owner == company else "[other company]"
         masked = list(_IDENTITY_MARKER.finditer(sanitized))
@@ -145,7 +182,7 @@ def _validate_anchors(conn, claim_id, documents, repo, filing_text):
                 "invalid Tier B claim citation anchor")
 
 
-def _claims(conn, company, analysis_type, lineage, canonical, patterns, repo, filing_text):
+def _claims(conn, company, analysis_type, lineage, canonical, patterns, provenance, repo, filing_text):
     scope = (lineage["claims_run_id"], company, analysis_type)
     rows = conn.execute(
         "SELECT claim_id, claim_order, claim_text, assertion_status FROM analysis_claims "
@@ -164,7 +201,7 @@ def _claims(conn, company, analysis_type, lineage, canonical, patterns, repo, fi
                 and type(row["claim_order"]) is int and row["claim_order"] > 0, "invalid Tier B claim row")
         if status == "asserted":
             _validate_anchors(conn, row["claim_id"], documents, repo, filing_text)
-            projected.append({"text": blind_text(row["claim_text"], canonical, patterns),
+            projected.append({"text": blind_text(row["claim_text"], canonical, patterns, provenance),
                               "order": row["claim_order"], "source_claim_id": row["claim_id"]})
             assembled.append(f"CLAIM: {row['claim_text']}")
         else:
@@ -185,7 +222,7 @@ def _claims(conn, company, analysis_type, lineage, canonical, patterns, repo, fi
     return content_hash, output, insufficient
 
 
-def _statements(conn, company, canonical, lineage, patterns):
+def _statements(conn, company, canonical, lineage, patterns, provenance):
     columns = ", ".join(_PERSONA_TEXT_COLUMNS.values())
     outputs = []
     for run_id in lineage["reuse_chain"]:
@@ -205,7 +242,7 @@ def _statements(conn, company, canonical, lineage, patterns):
                      [statement.text for statement in extract_statements(raw or "")])
             claims = [
                 {"id": identifier([SEGMENTATION_VERSION, canonical, lineage["run_id"], channel, position, digest(text)]),
-                 "text": blind_text(text, canonical, patterns)}
+                 "text": blind_text(text, canonical, patterns, provenance)}
                 for position, text in enumerate(texts, 1)
             ]
             result[channel] = ({"claims": claims, "lineage": lineage,
@@ -218,10 +255,11 @@ def _statements(conn, company, canonical, lineage, patterns):
     return result
 
 
-def build_packets(conn, evidence: dict, patterns, *, repo: Path) -> dict:
+def build_packets(conn, evidence: dict, patterns, *, repo: Path, provenance=None) -> dict:
     """Build one run's private packets without reading benchmark theme files."""
     result = {}
     filing_text = {}
+    provenance = provenance or provenance_redactions(evidence)
     for company, row in sorted(evidence["companies"].items()):
         sections = {}
         ai_inputs = {}
@@ -233,7 +271,7 @@ def build_packets(conn, evidence: dict, patterns, *, repo: Path) -> dict:
                 else:
                     try:
                         content_hash, claims, insufficient = _claims(
-                            conn, row["database_ticker"], analysis_type, lineage, company, patterns, repo, filing_text,
+                            conn, row["database_ticker"], analysis_type, lineage, company, patterns, provenance, repo, filing_text,
                         )
                         ai_inputs[analysis_type] = {"content_sha256": content_hash, "claims": claims,
                                                     "insufficient_evidence": insufficient, "lineage": lineage}
@@ -244,7 +282,7 @@ def build_packets(conn, evidence: dict, patterns, *, repo: Path) -> dict:
             sections[channel] = {**ai_inputs[analysis_type], "bundle_id": row["bundles"][channel]}
         lineage = row["committee"]
         statements = ({channel: lineage for channel in PERSONAS} if "abstention" in lineage else
-                      _statements(conn, row["database_ticker"], company, lineage, patterns))
+                      _statements(conn, row["database_ticker"], company, lineage, patterns, provenance))
         for channel in PERSONAS:
             sections[channel] = {**statements[channel], "bundle_id": row["bundles"][channel]}
         result[company] = sections
@@ -292,12 +330,13 @@ def validate_packets(packets, evidence, cohort):
                 "Tier B moat submetrics do not share the bound AI claim packet")
 
 
-def packet_plan(packets: dict, themes: list[dict], patterns) -> tuple[dict, list[dict]]:
+def packet_plan(packets: dict, themes: list[dict], patterns, *, provenance=None) -> tuple[dict, list[dict]]:
     """Deduplicate AI by company, match channel and content across runs."""
     from .contracts import THEME_SECTION
 
     units = {}
     links = []
+    provenance = provenance or provenance_redactions(packets)
     for run in RUNS:
         for company, channels in sorted(packets[run]["companies"].items()):
             for channel in CHANNELS:
@@ -317,9 +356,9 @@ def packet_plan(packets: dict, themes: list[dict], patterns) -> tuple[dict, list
                     identity = packet["content_sha256"] if channel in AI_TYPES else packets[run]["runs"]["committee"]
                     try:
                         body = {"company": company, "channel": assignment_channel,
-                                "themes": [{"id": theme["id"], "text": blind_text(theme["text"], company, patterns)}
+                                "themes": [{"id": theme["id"], "text": blind_text(theme["text"], company, patterns, provenance)}
                                            for theme in assignment_themes],
-                                "claims": [{"id": claim["id"], "text": blind_text(claim["text"], company, patterns)}
+                                "claims": [{"id": claim["id"], "text": blind_text(claim["text"], company, patterns, provenance)}
                                            for claim in packet["claims"]]}
                     except RestrictedPacketText:
                         abstention = "restricted_text"

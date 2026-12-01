@@ -166,7 +166,8 @@ def company_rows(links, consensus, source_scope):
         labels = {theme: source_scope[(theme, link["bundle_id"])] for theme in link["theme_ids"]}
         source_counts = Counter(labels.values())
         scored = reason is None
-        decisions = [item for item in result["decisions"] if item["theme_id"] in labels] if result and scored else []
+        recorded = [item for item in result["decisions"] if item["theme_id"] in labels] if result else []
+        decisions = recorded if scored else []
         diagnostic = link["channel"] == DIAGNOSTIC
         row = {
             **{key: link[key] for key in ("company", "run", "channel", "committee_reused", "insufficient_evidence")},
@@ -175,6 +176,8 @@ def company_rows(links, consensus, source_scope):
             "scope_counts": {SCOPE_LABELS[code]: source_counts[code] for code in SCOPE_LABELS},
             "judge_agreement": sum(item["decision"] != "Unresolved" for item in decisions),
             "judge_unresolved": sum(item["decision"] == "Unresolved" for item in decisions),
+            "one_sided_unresolved": (sum(item["decision"] == "Unresolved" for item in recorded)
+                                     if reason == "abstain_judge_failure" else 0),
             "unmatched_moat_claims": len(result["unmatched_claim_ids"]) if result and scored else None,
             "possible_contradictions": sum(bool(item["contradictions"]) for item in decisions),
             "same_edge_contradictions": sum(len(set(item["contradictions"])) == 1 and len(item["contradictions"]) == 2
@@ -196,6 +199,7 @@ def _aggregate(rows):
               "coverage": scored_companies / len(rows) if rows else None,
               "judge_agreement": sum(row["judge_agreement"] for row in rows),
               "judge_unresolved": sum(row["judge_unresolved"] for row in rows),
+              "one_sided_unresolved": sum(row["one_sided_unresolved"] for row in rows),
               "frozen_themes": total, "scope_counts": scope,
               "scope_shares": {label: count / total if total else None for label, count in scope.items()},
               "unmatched_moat_claims": sum(row["unmatched_moat_claims"] or 0 for row in rows),
@@ -251,6 +255,7 @@ def aggregate(rows, exclusions):
 
 VIEWS = ("full_benchmark", "addressable_10k")
 ENDPOINTS = ("lower", "upper")
+VIEW_COUNTS = ("eligible_themes", "scored_themes", "matches", "no_matches", "unresolved")
 
 
 def _support(rows, contributes):
@@ -265,7 +270,7 @@ def _endpoint_support(rows, view, bound):
 
 def _view_cells(rows, summary, view, *, paired):
     cells = {}
-    for key in ("eligible_themes", "scored_themes", "matches", "no_matches", "unresolved"):
+    for key in VIEW_COUNTS:
         support = _support(rows, lambda row: row[view][key] > 0)
         if key in ("matches", "no_matches", "unresolved"):
             support = min(support, _support(rows, lambda row: row[view]["scored_themes"] > row[view][key]))
@@ -323,6 +328,46 @@ def _run_cells(rows, summary, channel, *, paired_views=None):
     return result
 
 
+def _small_difference(*terms):
+    """Test contributor support before publishing counts that can be subtracted."""
+    companies = set().union(*(counts for _, counts in terms))
+    positive = negative = 0
+    for company in companies:
+        change = sum(sign * counts.get(company, 0) for sign, counts in terms)
+        positive += change > 0
+        negative += change < 0
+    return min((count for count in (positive, negative) if count), default=0) < PUBLIC_DISCLOSURE_MIN_CELL
+
+
+def _protected_subtractions(rows, paired, paired_views):
+    paired_companies = {row["company"] for row in paired}
+    unpaired = [row for row in rows if row["company"] not in paired_companies]
+    for key in ("frozen_themes", "judge_agreement", "judge_unresolved"):
+        if _support(unpaired, lambda row: row[key] > 0) < PUBLIC_DISCLOSURE_MIN_CELL:
+            return True
+    for label in SCOPE_LABELS.values():
+        if _support(unpaired, lambda row: row["scope_counts"][label] > 0) < PUBLIC_DISCLOSURE_MIN_CELL:
+            return True
+    if not paired_views:
+        return False
+
+    for key in VIEW_COUNTS:
+        full, addressable = ({row["company"]: row[view][key] for row in rows} for view in VIEWS)
+        paired_full, paired_addressable = (
+            {row["company"]: row[view][key] for row in paired_views[view]} for view in VIEWS
+        )
+        differences = (
+            ((1, full), (-1, addressable)),
+            ((1, paired_full), (-1, paired_addressable)),
+            ((1, full), (-1, paired_full)),
+            ((1, addressable), (-1, paired_addressable)),
+            ((1, full), (-1, addressable), (-1, paired_full), (1, paired_addressable)),
+        )
+        if any(_small_difference(*terms) for terms in differences):
+            return True
+    return False
+
+
 def _public_section(grouped, section, channel):
     result = {run: _run_cells(grouped[run], section["runs"][run], channel) for run in RUNS}
     union = {row["company"] for rows in grouped.values() for row in rows}
@@ -351,7 +396,8 @@ def _public_section(grouped, section, channel):
                 key = f"macro_{bound}"
                 changes[key] = (section["paired_delta"][view][key], support)
             result.setdefault("paired_delta", {})[view] = changes
-    return result
+    protected = any(_protected_subtractions(grouped[run], paired[run], by_view[run]) for run in RUNS)
+    return result, protected
 
 
 def _protected_cells(tree):
@@ -368,8 +414,10 @@ def _publish_cells(tree, protected):
 def public_report(private, rows):
     """Project allowlisted values under connected suppression across runs and views."""
     cells = {}
+    protected_subtraction = False
     for channel in CHANNELS:
         grouped = {run: [row for row in rows if row["channel"] == channel and row["run"] == run] for run in RUNS}
-        cells[channel] = _public_section(grouped, private["sections"][channel], channel)
+        cells[channel], channel_protected = _public_section(grouped, private["sections"][channel], channel)
+        protected_subtraction |= channel_protected
     return {"version": "tier-b-public-v1", "methodology": METHODOLOGY,
-            "sections": _publish_cells(cells, _protected_cells(cells))}
+            "sections": _publish_cells(cells, protected_subtraction or _protected_cells(cells))}

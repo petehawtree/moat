@@ -23,7 +23,7 @@ from .manifest import (
     ACCEPTED_MECHANICAL_SHA256, READY_PHASES, RESULT_FILES, bind, bound_json, file_hash, frozen_specs,
     mechanical_roots, output_paths, private_path, snapshot_path, support_ref, validate_manifest,
 )
-from .packets import build_packets, packet_plan, redactions, validate_packets
+from .packets import build_packets, packet_plan, provenance_redactions, redactions, validate_packets
 from .report import (
     aggregate, audit_sample, company_rows, expansion_selection, public_report, verify_expansion_cohort,
     verify_human_expansion, verify_initial_human,
@@ -210,10 +210,11 @@ def _verified_evidence(data, cohort):
 
 def _snapshot_packets(data, cohort, indexes, repo):
     patterns = redactions(_names(data, cohort))
+    provenance = provenance_redactions(indexes, data["run_sets"])
     packets = {}
     for run in RUNS:
         with _open_run(data["run_sets"][run]["database"]) as db:
-            packets[run] = build_packets(db.conn, indexes[run], patterns, repo=repo)
+            packets[run] = build_packets(db.conn, indexes[run], patterns, repo=repo, provenance=provenance)
     return packets
 
 
@@ -315,7 +316,8 @@ def execute(action, data, repo, extra=None):
     patterns = redactions({company: names[company] + benchmark_names[company] for company in cohort})
     for run, packet in packets.items():
         validate_packets(packet, indexes[run], cohort)
-    units, links = packet_plan(packets, themes, patterns)
+    provenance = provenance_redactions(indexes, data["run_sets"], packets)
+    units, links = packet_plan(packets, themes, patterns, provenance=provenance)
     configuration = data["judging"]
     if action == "judge-exchange":
         blinded, _ = blind_exchange(units, configuration["shuffle_seeds"][extra])

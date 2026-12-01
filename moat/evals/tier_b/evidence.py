@@ -55,14 +55,16 @@ def timestamp(value):
 
 def index_documents(conn, row) -> dict:
     """Use the persisted request's ordered document map, including unused citations."""
+    persisted_at = timestamp(row["created_at"])
     attempts = conn.execute(
-        "SELECT attempt_id, accession_number, model_id, prompt_sha256, protocol_version, document_map "
+        "SELECT attempt_id, accession_number, model_id, prompt_sha256, protocol_version, document_map, created_at "
         "FROM analysis_attempts WHERE run_id = ? AND ticker = ? AND outcome = 'persisted' ORDER BY attempt_id",
         (row["run_id"], row["ticker"]),
     )
     matches = []
     for attempt in attempts:
-        if (attempt["model_id"], attempt["protocol_version"]) != (row["model"], row["prompt_version"]):
+        if ((attempt["model_id"], attempt["protocol_version"]) != (row["model"], row["prompt_version"])
+                or timestamp(attempt["created_at"]) != persisted_at):
             continue
         mapping = decode_json(attempt["document_map"].encode())
         require(isinstance(mapping, dict), "invalid Tier B filing document map")
@@ -99,11 +101,13 @@ def index_documents(conn, row) -> dict:
             require(sections == [section for section in DOCUMENT_ORDER if section in sections],
                     "Tier B request does not follow production document order")
             matches.append({"attempt_id": attempt["attempt_id"], "accession_number": attempt["accession_number"],
+                            "created_at": attempt["created_at"],
                             "prompt_sha256": attempt["prompt_sha256"], "documents": documents})
     require(matches, "no verifiable document map for Tier B analysis")
     require(all(match["documents"] == matches[0]["documents"] for match in matches),
             "ambiguous Tier B filing request")
-    return {"request_attempts": [{key: match[key] for key in ("attempt_id", "accession_number")} for match in matches],
+    return {"request_attempts": [{key: match[key] for key in ("attempt_id", "accession_number", "created_at")}
+                                 for match in matches],
             "prompt_sha256": matches[0]["prompt_sha256"], "documents": matches[0]["documents"]}
 
 
@@ -114,10 +118,14 @@ def resolve_claims(conn, selected) -> dict:
     lineage = []
     stale_at_snapshot = {}
     anchor = None
+    reused_at = None
     while row is not None:
         run_id = row["run_id"]
         require(run_id not in seen, "cyclic Tier B AI cache reuse")
         seen.add(run_id)
+        created_at = timestamp(row["created_at"])
+        require(reused_at is None or created_at <= reused_at, "Tier B AI reuse source postdates its copy")
+        reused_at = created_at
         require(row["cache_key"] == selected["cache_key"] and is_digest(row["cache_key"])
                 and (row["model"], row["prompt_version"]) == (selected["model"], selected["prompt_version"])
                 and row["claim_coverage"] == 1.0,

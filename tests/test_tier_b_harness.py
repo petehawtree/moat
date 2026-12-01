@@ -23,7 +23,8 @@ from moat.evals.tier_b.evidence import NO_EVIDENCE, evidence_for_review, index_d
 from moat.evals.tier_b.judging import REASONS, _check_attempts, blind_exchange, import_judge, reconcile, validate_output
 from moat.evals.tier_b.manifest import bind, build_manifest, file_hash, support_ref, validate_manifest
 from moat.evals.tier_b.packets import (
-    SEGMENTATION_VERSION, blind_text, build_packets, packet_plan, redactions, split_thesis, validate_packets,
+    SEGMENTATION_VERSION, blind_text, build_packets, packet_plan, provenance_redactions, redactions,
+    split_thesis, validate_packets,
 )
 from moat.evals.tier_b.report import (
     aggregate, audit_sample, company_rows, public_report, verify_expansion_cohort, verify_human_expansion,
@@ -1252,7 +1253,7 @@ def test_receipts_require_exchange_order_and_session_wide_request_ids():
         import_judge(duplicate, packets, crosswalk, configuration, slot)
 
 
-def test_one_judge_failure_puts_all_recorded_unresolved_decisions_in_audit():
+def test_one_judge_failure_keeps_recorded_unresolved_in_audit_and_report():
     link, _, scope = _scoring_example()
     survivor = {"decisions": [{"theme_id": theme, "decision": "No match", "claim_id": None,
                               "reason": "no_candidate_claim"} for theme in link["theme_ids"]], "unmatched_claim_ids": []}
@@ -1263,7 +1264,14 @@ def test_one_judge_failure_puts_all_recorded_unresolved_decisions_in_audit():
     assert all(row["category"] == "unresolved" for row in sample["decisions"])
     automatic = company_rows([link], consensus, scope)[0]
     assert automatic["abstention"] == "abstain_judge_failure"
-    assert automatic["full_benchmark"]["scored_themes"] == 0
+    assert automatic["one_sided_unresolved"] == len(sample["decisions"])
+    assert automatic["judge_unresolved"] == 0
+    for view in ("full_benchmark", "addressable_10k"):
+        assert automatic[view]["scored_themes"] == automatic[view]["unresolved"] == 0
+        assert automatic[view]["lower"] is automatic[view]["upper"] is None
+    summary = aggregate([automatic], EXCLUSIONS)["sections"][link["channel"]]["runs"]["baseline"]
+    assert summary["one_sided_unresolved"] == 3
+    assert summary["full_benchmark"]["macro_upper"] is None
 
 
 def test_expansion_rejects_changes_to_bound_initial_judgments(sampled_packet_setup):
@@ -1341,18 +1349,21 @@ def _supported_public_rows(entrant_count):
                        "abstention": None if scored else "synthetic_abstention",
                        "frozen_themes": 15,
                        "scope_counts": {"available_from_10k": 9, "Not available from the 10-K": 3, "source_unclear": 3},
-                       "judge_agreement": 13 if scored else 0, "judge_unresolved": 2 if scored else 0,
+                       "judge_agreement": 12 if scored else 0, "judge_unresolved": 3 if scored else 0,
+                       "one_sided_unresolved": 0,
                        "unmatched_moat_claims": diagnostic, "insufficient_evidence": diagnostic,
                        "possible_contradictions": 2 * diagnostic, "same_edge_contradictions": diagnostic,
                        "committee_reused": False}
                 if channel != "moat_contradictions":
                     for view, eligible in (("full_benchmark", 15), ("addressable_10k", 9)):
-                        matched = (3 if run == "baseline" else 4) if scored else 0
+                        outside = int(view == "full_benchmark")
+                        matched = ((3 if run == "baseline" else 4) + outside) if scored else 0
+                        unresolved = (2 + outside) if scored else 0
                         row[view] = {"eligible_themes": eligible, "scored_themes": eligible if scored else 0,
-                                     "matches": matched, "no_matches": eligible - matched - 2 if scored else 0,
-                                     "unresolved": 2 if scored else 0,
+                                     "matches": matched, "no_matches": eligible - matched - unresolved if scored else 0,
+                                     "unresolved": unresolved,
                                      "lower": matched / eligible if scored else None,
-                                     "upper": (matched + 2) / eligible if scored else None}
+                                     "upper": (matched + unresolved) / eligible if scored else None}
                 rows.append(row)
     return rows
 
@@ -1361,12 +1372,12 @@ def test_public_report_includes_interpretation_counts_when_fully_supported():
     rows = _supported_public_rows(5)
     out = public_report(aggregate(rows, EXCLUSIONS), rows)["sections"]["moat"]
     assert out["baseline"]["full_benchmark"] == {
-        "eligible_themes": 24 * 15, "scored_themes": 14 * 15, "matches": 14 * 3,
-        "no_matches": 14 * 10, "unresolved": 14 * 2, "scored_companies": 14,
-        "macro_lower": 0.2, "macro_upper": pytest.approx(1 / 3),
+        "eligible_themes": 24 * 15, "scored_themes": 14 * 15, "matches": 14 * 4,
+        "no_matches": 14 * 8, "unresolved": 14 * 3, "scored_companies": 14,
+        "macro_lower": pytest.approx(4 / 15), "macro_upper": pytest.approx(7 / 15),
     }
-    assert out["baseline"]["counts"]["judge_agreement"] == 14 * 13
-    assert out["baseline"]["counts"]["judge_unresolved"] == 14 * 2
+    assert out["baseline"]["counts"]["judge_agreement"] == 14 * 12
+    assert out["baseline"]["counts"]["judge_unresolved"] == 14 * 3
     assert out["candidate"]["scope_shares"]["Not available from the 10-K"] == 0.2
     assert out["paired_margins"] == {"entrants": 5, "exits": 5, "both_scored": 9, "neither_scored": 5}
     assert out["paired"]["candidate"]["addressable_10k"]["scored_themes"] == 81
@@ -1430,3 +1441,113 @@ def test_copied_committee_uses_verified_origin_filing_provenance(synthetic_tier_
     ])
     assert {doc["accession_number"] for doc in filing_sets[row["bundles"]["bear"]]} == {"filing-old"}
     assert {doc["accession_number"] for doc in filing_sets[row["bundles"]["moat"]]} == {"filing-later"}
+
+
+def _set_match_count(row, view, matched):
+    stats = row[view]
+    denominator = stats["scored_themes"]
+    stats.update(matches=matched, no_matches=denominator - matched - stats["unresolved"],
+                 lower=matched / denominator, upper=(matched + stats["unresolved"]) / denominator)
+
+
+def test_public_report_suppresses_subtraction_that_reveals_one_non_addressable_match():
+    rows = _supported_public_rows(5)
+    for row in rows:
+        if row["channel"] == "moat" and row["abstention"] is None:
+            matched = 5 if row["run"] == "baseline" or row["company"] == "fixture-0" else 4
+            _set_match_count(row, "full_benchmark", matched)
+
+    private = aggregate(rows, EXCLUSIONS)
+    candidate = private["sections"]["moat"]["runs"]["candidate"]
+    assert candidate["full_benchmark"]["matches"] == 57
+    assert candidate["addressable_10k"]["matches"] == 56
+    projection = public_report(private, rows)
+    assert '"suppressed_lt_5"' not in json.dumps(projection)
+    public = projection["sections"]["moat"]["candidate"]
+    assert public["full_benchmark"]["matches"] == "withheld_secondary_suppression"
+    assert public["addressable_10k"]["matches"] == "withheld_secondary_suppression"
+    assert public["full_benchmark"]["macro_lower"] == "withheld_secondary_suppression"
+
+
+def test_public_report_suppresses_subtraction_that_reveals_one_entrant_match():
+    rows = _supported_public_rows(5)
+    for row in rows:
+        if row["channel"] != "moat" or row["abstention"] is not None:
+            continue
+        if row["run"] == "baseline":
+            _set_match_count(row, "full_benchmark", 5)
+        elif int(row["company"].split("-")[-1]) < 9:
+            _set_match_count(row, "full_benchmark", 4)
+            _set_match_count(row, "addressable_10k", 2)
+        else:
+            _set_match_count(row, "full_benchmark", int(row["company"] == "fixture-14"))
+            _set_match_count(row, "addressable_10k", 0)
+
+    private = aggregate(rows, EXCLUSIONS)
+    section = private["sections"]["moat"]
+    assert section["entrants"] == 5
+    assert section["runs"]["candidate"]["full_benchmark"]["matches"] == 37
+    assert section["paired"]["candidate"]["full_benchmark"]["matches"] == 36
+    projection = public_report(private, rows)
+    assert '"suppressed_lt_5"' not in json.dumps(projection)
+    public = projection["sections"]["moat"]
+    assert public["candidate"]["full_benchmark"]["matches"] == "withheld_secondary_suppression"
+    assert public["paired"]["candidate"]["full_benchmark"]["matches"] == "withheld_secondary_suppression"
+
+
+def test_judge_exchanges_mask_bound_origin_and_cache_key_in_source_text(synthetic_tier_b):
+    config, _, _ = synthetic_tier_b
+    baseline = Path(config["baseline_db"])
+    baseline.chmod(0o644)
+    origin = "prior-committee"
+    with sqlite3.connect(baseline) as conn:
+        key = conn.execute("SELECT cache_key FROM committee_verdicts WHERE run_id=?", (origin,)).fetchone()[0]
+        source = f"Repeat demand persisted in {origin}; evidence {key.upper()}."
+        conn.execute("UPDATE committee_verdicts SET investment_thesis=?", (source,))
+    baseline.chmod(0o444)
+
+    indexes = {}
+    for run in RUNS:
+        with ImmutableDatabase(Path(config[f"{run}_db"]), f"{run}-v1") as db:
+            indexes[run] = index_run(db, run, COHORT)
+    packets = {}
+    patterns = redactions(NAMES)
+    provenance = provenance_redactions(indexes)
+    for run in RUNS:
+        with ImmutableDatabase(Path(config[f"{run}_db"]), f"{run}-v1") as db:
+            packets[run] = build_packets(db.conn, indexes[run], patterns, repo=REPO_ROOT, provenance=provenance)
+    thesis = packets["baseline"]["companies"]["AAA"]["bull_thesis"]
+    assert thesis["lineage"]["origin"]["run_id"] == origin
+    assert thesis["claims"][0]["text"] == "Repeat demand persisted in [provenance]; evidence [provenance]."
+
+    theme = {"ticker": "AAA", "section": "bull", "id": digest("synthetic-provenance-theme"),
+             "text": f"Demand persisted around {origin} with evidence {key}."}
+    units, _ = packet_plan(packets, [theme], patterns, provenance=provenance_redactions(indexes, packets))
+    for seed in ("1" * 64, "2" * 64):
+        exchange, _ = blind_exchange(units, seed)
+        serialized = json.dumps(exchange).lower()
+        assert origin not in serialized and key not in serialized
+        assert "repeat demand persisted in [provenance]" in serialized
+        assert "demand persisted around [provenance]" in serialized
+
+
+@pytest.mark.parametrize("late_ancestor", (True, False))
+def test_historical_binding_rejects_late_reuse_source_or_request(synthetic_tier_b, late_ancestor):
+    config, _, _ = synthetic_tier_b
+    path = Path(config["baseline_db"])
+    path.chmod(0o644)
+    later = "2026-01-02T00:00:00Z"
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE analysis_attempts SET created_at=? WHERE run_id='root'", (later,))
+        if late_ancestor:
+            conn.execute("UPDATE ai_analysis SET created_at=? WHERE run_id='root'", (later,))
+    path.chmod(0o444)
+
+    with ImmutableDatabase(path, "baseline-v1") as db:
+        evidence = index_run(db, "baseline", COHORT)
+        packets = build_packets(db.conn, evidence, redactions(NAMES), repo=REPO_ROOT)
+    row = evidence["companies"]["AAA"]
+    assert row["analysis"]["moat"]["abstention"] == "invalid_analysis_provenance"
+    assert row["committee"]["abstention"] == "unbound_committee_analysis"
+    assert row["bundles"]["moat"] == NO_EVIDENCE
+    assert packets["companies"]["AAA"]["moat"]["abstention"] == "invalid_analysis_provenance"

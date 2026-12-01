@@ -17,7 +17,7 @@ from moat.evals.database import ImmutableDatabase
 from moat.evals.manifest import build_manifest as mechanical_manifest
 from moat.evals.tier_b import cli, manifest as tier_b_manifest, workflow
 from moat.evals.tier_b.benchmark import VERSION as PROFILE_VERSION, cohort_file, freeze_themes, inventory, normalize_record
-from moat.evals.tier_b.contracts import RUNS
+from moat.evals.tier_b.contracts import RUNS, SECONDARY
 from moat.evals.tier_b.contracts import CHANNELS, TierBError, decode_json, digest, identifier, read_json
 from moat.evals.tier_b.evidence import NO_EVIDENCE, evidence_for_review, index_documents, index_run
 from moat.evals.tier_b.judging import REASONS, _check_attempts, blind_exchange, import_judge, reconcile, validate_output
@@ -1347,8 +1347,15 @@ def _supported_public_rows(entrant_count):
                 diagnostic_index = index + int(run == "candidate" and index < 9)
                 diagnostic = int(scored and diagnostic_index % 2 == 0)
                 candidate = int(run == "candidate")
-                available, unavailable = 9 + candidate, 3 + candidate
-                unresolved_total = 3 + 2 * candidate
+                if channel in SECONDARY:
+                    available, unavailable = 7 - candidate, 4 + 2 * candidate
+                    addressable_matches = addressable_unresolved = 1 + candidate
+                    outside_matches = outside_unresolved = 2 + candidate
+                else:
+                    available, unavailable = 9 + candidate, 3 + candidate
+                    addressable_matches, addressable_unresolved = 3 + candidate, 2 + candidate
+                    outside_matches = outside_unresolved = 1 + candidate
+                unresolved_total = addressable_unresolved + outside_unresolved
                 row = {"company": f"fixture-{index}", "run": run, "channel": channel,
                        "abstention": None if scored else "synthetic_abstention",
                        "frozen_themes": 15,
@@ -1363,8 +1370,8 @@ def _supported_public_rows(entrant_count):
                 if channel != "moat_contradictions":
                     for view, eligible in (("full_benchmark", 15), ("addressable_10k", available)):
                         outside = int(view == "full_benchmark")
-                        matched = (3 + candidate + outside * (1 + candidate)) if scored else 0
-                        unresolved = (2 + candidate + outside * (1 + candidate)) if scored else 0
+                        matched = (addressable_matches + outside * outside_matches) if scored else 0
+                        unresolved = (addressable_unresolved + outside * outside_unresolved) if scored else 0
                         row[view] = {"eligible_themes": eligible, "scored_themes": eligible if scored else 0,
                                      "matches": matched, "no_matches": eligible - matched - unresolved if scored else 0,
                                      "unresolved": unresolved,
@@ -1376,7 +1383,8 @@ def _supported_public_rows(entrant_count):
 
 def test_public_report_includes_interpretation_counts_when_fully_supported():
     rows = _supported_public_rows(5)
-    out = public_report(aggregate(rows, EXCLUSIONS), rows)["sections"]["moat"]
+    sections = public_report(aggregate(rows, EXCLUSIONS), rows)["sections"]
+    out = sections["moat"]
     assert out["baseline"]["full_benchmark"] == {
         "eligible_themes": 24 * 15, "scored_themes": 14 * 15, "matches": 14 * 4,
         "no_matches": 14 * 8, "unresolved": 14 * 3, "scored_companies": 14,
@@ -1388,6 +1396,12 @@ def test_public_report_includes_interpretation_counts_when_fully_supported():
     assert out["paired_margins"] == {"entrants": 5, "exits": 5, "both_scored": 9, "neither_scored": 5}
     assert out["paired"]["candidate"]["addressable_10k"]["scored_themes"] == 90
     assert out["paired_delta"]["addressable_10k"]["macro_lower"] == pytest.approx(1 / 15)
+    label = "Not available from the 10-K"
+    for primary, secondary in (("management", "management_quality"), ("bull", "bull_thesis")):
+        primary_row = sections[primary]["paired"]["baseline"]
+        secondary_row = sections[secondary]["paired"]["baseline"]
+        assert [primary_row["counts"][label], secondary_row["counts"][label]] == [27, 36]
+        assert secondary_row["scope_shares"][label] == pytest.approx(4 / 15)
 
 
 def test_public_report_protects_linked_counts_when_a_paired_margin_is_small():
@@ -1551,6 +1565,35 @@ def test_public_report_suppresses_paired_source_scope_change_supported_by_one_co
         assert section["paired"][run]["counts"][label] == "withheld_secondary_suppression"
         assert section["paired"][run]["scope_shares"][label] == "withheld_secondary_suppression"
         assert section[run]["scope_shares"][label] == "withheld_secondary_suppression"
+
+
+@pytest.mark.parametrize(("primary", "secondary"), (
+    ("management", "management_quality"), ("bull", "bull_thesis"),
+))
+def test_public_report_suppresses_one_company_source_scope_difference_between_linked_sections(primary, secondary):
+    rows = _supported_public_rows(5)
+    paired_companies = {f"fixture-{index}" for index in range(9)}
+    label = "Not available from the 10-K"
+    for row in rows:
+        if row["channel"] == secondary and row["run"] == "baseline" and row["company"] in paired_companies:
+            scope = row["scope_counts"]
+            scope[label] = 3 + int(row["company"] == "fixture-0")
+            scope["source_unclear"] = row["frozen_themes"] - scope["available_from_10k"] - scope[label]
+
+    private = aggregate(rows, EXCLUSIONS)
+    sections = private["sections"]
+    assert [sections[channel]["paired"]["baseline"]["scope_counts"][label] for channel in (primary, secondary)] == [
+        27, 28,
+    ]
+    projection = public_report(private, rows)
+    assert '"suppressed_lt_5"' not in json.dumps(projection)
+    for channel in (primary, secondary):
+        published = projection["sections"][channel]
+        for group in (published, published["paired"]):
+            for run in RUNS:
+                assert group[run]["counts"][label] == "withheld_secondary_suppression"
+                assert group[run]["scope_shares"][label] == "withheld_secondary_suppression"
+                assert group[run]["full_benchmark"]["macro_lower"] == "withheld_secondary_suppression"
 
 
 def test_public_report_suppresses_one_contributor_to_paired_change_outside_addressable_view():

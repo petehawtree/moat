@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from itertools import product
 from statistics import mean
 
 from moat.evals.constants import PUBLIC_DISCLOSURE_MIN_CELL
@@ -254,6 +255,7 @@ def aggregate(rows, exclusions):
 
 
 VIEWS = ("full_benchmark", "addressable_10k")
+COHORTS = ("overall", "paired")
 ENDPOINTS = ("lower", "upper")
 VIEW_OUTCOMES = ("matches", "no_matches", "unresolved")
 VIEW_COUNTS = ("eligible_themes", "scored_themes", *VIEW_OUTCOMES)
@@ -343,42 +345,65 @@ def _small_difference(*terms):
     return min((count for count in (positive, negative) if count), default=0) < PUBLIC_DISCLOSURE_MIN_CELL
 
 
-def _protected_subtractions(rows, paired, paired_views):
-    paired_companies = {row["company"] for row in paired}
-    unpaired = [row for row in rows if row["company"] not in paired_companies]
-    for key in ("frozen_themes", *JUDGE_COUNTS):
-        if _support(unpaired, lambda row: row[key] > 0) < PUBLIC_DISCLOSURE_MIN_CELL:
-            return True
-    for label in SCOPE_LABELS.values():
-        if _support(unpaired, lambda row: row["scope_counts"][label] > 0) < PUBLIC_DISCLOSURE_MIN_CELL:
-            return True
-    if not paired_views:
-        return False
-
-    for key in VIEW_COUNTS:
-        full, addressable = ({row["company"]: row[view][key] for row in rows} for view in VIEWS)
-        paired_full, paired_addressable = (
-            {row["company"]: row[view][key] for row in paired_views[view]} for view in VIEWS
-        )
-        differences = (
-            ((1, full), (-1, addressable)),
-            ((1, paired_full), (-1, paired_addressable)),
-            ((1, full), (-1, paired_full)),
-            ((1, addressable), (-1, paired_addressable)),
-            ((1, full), (-1, addressable), (-1, paired_full), (1, paired_addressable)),
-        )
-        if any(_small_difference(*terms) for terms in differences):
+def _protected_count_grid(counts, axes, *, fixed_across_runs=()):
+    """Check each subtraction and its combinations across the published axes."""
+    choices = [((first,), (second,), (first, second)) for first, second in axes]
+    for selection in product(*choices):
+        if all(len(values) == 1 for values in selection):
+            continue  # Direct cells already have their own support checks.
+        if len(selection[0]) == 2 and all(
+            cell in fixed_across_runs and counts[(RUNS[0], *cell)] == counts[(RUNS[1], *cell)]
+            for cell in product(*selection[1:])
+        ):
+            continue  # The same frozen denominator is published twice.
+        terms = [
+            ((-1) ** sum(index for index, _ in term), counts[tuple(value for _, value in term)])
+            for term in product(*(enumerate(values) for values in selection))
+        ]
+        if _small_difference(*terms):
             return True
     return False
 
 
-def _protected_run_difference(rows_by_run, keys, *, view=None):
-    for key in keys:
-        baseline, candidate = (
-            {row["company"]: (row if view is None else row[view])[key] or 0 for row in rows_by_run[run]}
-            for run in RUNS
-        )
-        if _small_difference((1, candidate), (-1, baseline)):
+def _counts_by_company(groups, contribution):
+    return {cell: {row["company"]: contribution(row) or 0 for row in rows} for cell, rows in groups.items()}
+
+
+def _protected_subtractions(grouped, paired, paired_views, channel):
+    runs = {(run,): grouped[run] for run in RUNS}
+    for key in _diagnostic_counts(channel):
+        if _protected_count_grid(_counts_by_company(runs, lambda row: row[key]), (RUNS,)):
+            return True
+
+    cohorts = {(run, "overall"): grouped[run] for run in RUNS}
+    cohorts.update({(run, "paired"): paired[run] for run in RUNS})
+    axes = (RUNS, COHORTS)
+    for key in ("frozen_themes", *JUDGE_COUNTS):
+        fixed = {(cohort,) for cohort in COHORTS} if key == "frozen_themes" else ()
+        if _protected_count_grid(_counts_by_company(cohorts, lambda row: row[key]), axes, fixed_across_runs=fixed):
+            return True
+    for label in SCOPE_LABELS.values():
+        scope = _counts_by_company(cohorts, lambda row: row["scope_counts"][label])
+        complement = _counts_by_company(cohorts, lambda row: row["frozen_themes"] - row["scope_counts"][label])
+        if _protected_count_grid(scope, axes) or _protected_count_grid(complement, axes):
+            return True
+    if channel == DIAGNOSTIC:
+        return False
+
+    for key in VIEW_COUNTS:
+        counts = {
+            (run, cohort, view): {
+                row["company"]: row[view][key]
+                for row in (grouped[run] if cohort == "overall" else paired_views[run][view])
+            }
+            for run, cohort, view in product(RUNS, COHORTS, VIEWS)
+        }
+        fixed = ()
+        if key == "eligible_themes":
+            fixed = {(cohort, "full_benchmark") for cohort in COHORTS}
+        elif key == "scored_themes":
+            fixed = {("paired", "full_benchmark")}
+        if _protected_count_grid(counts, (RUNS, COHORTS, VIEWS), fixed_across_runs=fixed):
             return True
     return False
 
@@ -411,14 +436,7 @@ def _public_section(grouped, section, channel):
                 key = f"macro_{bound}"
                 changes[key] = (section["paired_delta"][view][key], support)
             result.setdefault("paired_delta", {})[view] = changes
-    protected = any(_protected_subtractions(grouped[run], paired[run], by_view[run]) for run in RUNS)
-    protected |= _protected_run_difference(grouped, (*JUDGE_COUNTS, *_diagnostic_counts(channel)))
-    protected |= _protected_run_difference(paired, JUDGE_COUNTS)
-    if channel != DIAGNOSTIC:
-        for view in VIEWS:
-            protected |= _protected_run_difference(grouped, VIEW_OUTCOMES, view=view)
-            protected |= _protected_run_difference({run: by_view[run][view] for run in RUNS}, VIEW_OUTCOMES, view=view)
-    return result, protected
+    return result, _protected_subtractions(grouped, paired, by_view, channel)
 
 
 def _protected_cells(tree):

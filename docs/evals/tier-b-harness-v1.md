@@ -237,6 +237,8 @@ same bytes is safe. A changed freeze requires a separate private execution.
 - Public numeric figures use a connected family across runs and linked
   sections. The allowlist includes recall denominators, judge agreement and
   unresolved counts, source shares, and paired comparisons. A protected cell
-  suppresses its linked counts and rates. The same check covers counts that
-  can be recovered by subtracting totals across views, cohorts, or runs.
+  suppresses its linked counts and rates. The contributor check covers
+  source-scope counts and their complements and combines subtractions across
+  runs, recall views, and cohorts. A denominator fixed by the frozen
+  benchmark and identical in both runs is treated as one count.
   Unmatched claims have no precision denominator.

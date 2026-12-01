@@ -1346,11 +1346,14 @@ def _supported_public_rows(entrant_count):
                           or (run == "candidate" and 14 <= index < 14 + entrant_count))
                 diagnostic_index = index + int(run == "candidate" and index < 9)
                 diagnostic = int(scored and diagnostic_index % 2 == 0)
-                unresolved_total = 3 + int(run == "candidate")
+                candidate = int(run == "candidate")
+                available, unavailable = 9 + candidate, 3 + candidate
+                unresolved_total = 3 + 2 * candidate
                 row = {"company": f"fixture-{index}", "run": run, "channel": channel,
                        "abstention": None if scored else "synthetic_abstention",
                        "frozen_themes": 15,
-                       "scope_counts": {"available_from_10k": 9, "Not available from the 10-K": 3, "source_unclear": 3},
+                       "scope_counts": {"available_from_10k": available, "Not available from the 10-K": unavailable,
+                                        "source_unclear": 15 - available - unavailable},
                        "judge_agreement": 15 - unresolved_total if scored else 0,
                        "judge_unresolved": unresolved_total if scored else 0,
                        "one_sided_unresolved": 0,
@@ -1358,10 +1361,10 @@ def _supported_public_rows(entrant_count):
                        "possible_contradictions": 2 * diagnostic, "same_edge_contradictions": diagnostic,
                        "committee_reused": False}
                 if channel != "moat_contradictions":
-                    for view, eligible in (("full_benchmark", 15), ("addressable_10k", 9)):
+                    for view, eligible in (("full_benchmark", 15), ("addressable_10k", available)):
                         outside = int(view == "full_benchmark")
-                        matched = ((3 if run == "baseline" else 4) + outside) if scored else 0
-                        unresolved = (unresolved_total - 1 + outside) if scored else 0
+                        matched = (3 + candidate + outside * (1 + candidate)) if scored else 0
+                        unresolved = (2 + candidate + outside * (1 + candidate)) if scored else 0
                         row[view] = {"eligible_themes": eligible, "scored_themes": eligible if scored else 0,
                                      "matches": matched, "no_matches": eligible - matched - unresolved if scored else 0,
                                      "unresolved": unresolved,
@@ -1381,10 +1384,10 @@ def test_public_report_includes_interpretation_counts_when_fully_supported():
     }
     assert out["baseline"]["counts"]["judge_agreement"] == 14 * 12
     assert out["baseline"]["counts"]["judge_unresolved"] == 14 * 3
-    assert out["candidate"]["scope_shares"]["Not available from the 10-K"] == 0.2
+    assert out["candidate"]["scope_shares"]["Not available from the 10-K"] == pytest.approx(4 / 15)
     assert out["paired_margins"] == {"entrants": 5, "exits": 5, "both_scored": 9, "neither_scored": 5}
-    assert out["paired"]["candidate"]["addressable_10k"]["scored_themes"] == 81
-    assert out["paired_delta"]["addressable_10k"]["macro_lower"] == pytest.approx(1 / 9)
+    assert out["paired"]["candidate"]["addressable_10k"]["scored_themes"] == 90
+    assert out["paired_delta"]["addressable_10k"]["macro_lower"] == pytest.approx(1 / 15)
 
 
 def test_public_report_protects_linked_counts_when_a_paired_margin_is_small():
@@ -1458,7 +1461,7 @@ def test_public_report_suppresses_subtraction_that_reveals_one_non_addressable_m
     for row in rows:
         if row["channel"] == "moat" and row["abstention"] is None:
             if row["run"] == "baseline":
-                matched = 6
+                matched = 7
             else:
                 matched = 5 if row["company"] == "fixture-0" else 4
             _set_match_count(row, "full_benchmark", matched)
@@ -1481,7 +1484,7 @@ def test_public_report_suppresses_subtraction_that_reveals_one_entrant_match():
         if row["channel"] != "moat" or row["abstention"] is not None:
             continue
         if row["run"] == "baseline":
-            _set_match_count(row, "full_benchmark", 6)
+            _set_match_count(row, "full_benchmark", 7)
             _set_match_count(row, "addressable_10k", 4)
         elif int(row["company"].split("-")[-1]) < 9:
             _set_match_count(row, "full_benchmark", 4)
@@ -1526,6 +1529,49 @@ def test_public_report_suppresses_paired_cross_run_difference_supported_by_one_c
         assert published["full_benchmark"]["unresolved"] == "withheld_secondary_suppression"
         assert published["counts"]["judge_unresolved"] == "withheld_secondary_suppression"
         assert published["full_benchmark"]["macro_upper"] == "withheld_secondary_suppression"
+
+
+def test_public_report_suppresses_paired_source_scope_change_supported_by_one_company():
+    rows = _supported_public_rows(5)
+    paired_companies = {f"fixture-{index}" for index in range(9)}
+    label = "Not available from the 10-K"
+    for row in rows:
+        if row["channel"] == "moat" and row["run"] == "candidate" and row["company"] in paired_companies:
+            scope = row["scope_counts"]
+            scope[label] = 3 + int(row["company"] == "fixture-0")
+            scope["source_unclear"] = row["frozen_themes"] - scope["available_from_10k"] - scope[label]
+
+    private = aggregate(rows, EXCLUSIONS)
+    paired = private["sections"]["moat"]["paired"]
+    assert [paired[run]["scope_counts"][label] for run in RUNS] == [27, 28]
+    projection = public_report(private, rows)
+    assert '"suppressed_lt_5"' not in json.dumps(projection)
+    for run in RUNS:
+        section = projection["sections"]["moat"]
+        assert section["paired"][run]["counts"][label] == "withheld_secondary_suppression"
+        assert section["paired"][run]["scope_shares"][label] == "withheld_secondary_suppression"
+        assert section[run]["scope_shares"][label] == "withheld_secondary_suppression"
+
+
+def test_public_report_suppresses_one_contributor_to_paired_change_outside_addressable_view():
+    rows = _supported_public_rows(5)
+    paired_companies = {f"fixture-{index}" for index in range(9)}
+    for row in rows:
+        if row["channel"] == "moat" and row["run"] == "candidate" and row["company"] in paired_companies:
+            _set_match_count(row, "full_benchmark", 5 + int(row["company"] == "fixture-0"))
+
+    private = aggregate(rows, EXCLUSIONS)
+    paired = private["sections"]["moat"]["paired"]
+    views = ("full_benchmark", "addressable_10k")
+    assert [[paired[run][view]["matches"] for view in views] for run in RUNS] == [[36, 27], [46, 36]]
+    projection = public_report(private, rows)
+    assert '"suppressed_lt_5"' not in json.dumps(projection)
+    section = projection["sections"]["moat"]
+    for view in views:
+        for run in RUNS:
+            assert section["paired"][run][view]["matches"] == "withheld_secondary_suppression"
+            assert section["paired"][run][view]["macro_lower"] == "withheld_secondary_suppression"
+        assert section["paired_delta"][view]["macro_lower"] == "withheld_secondary_suppression"
 
 
 def test_both_judge_exchanges_mask_bound_filenames_and_lowercase_qualified_tickers(scoped_packet_setup):

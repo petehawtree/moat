@@ -193,6 +193,20 @@ specification.
   uncertainty. Letter grades map F/D/C/B/A to 0/1/2/3/4 with +/- 0.33.
   Associations are Spearman correlations.
 
+## Tier B choices (§10, §11 and Amendment 2)
+
+- Tier B judging is governed prospectively by frozen Amendment 2 and
+  `tier-b-judge-spec-v1.md`. The strict rubric is unchanged by source scope:
+  full-benchmark and 10-K-addressable recall reuse the same one-to-one match
+  decisions.
+- Themes are audited for atomicity and source-boundary splits before the theme
+  file is frozen. Two separate source-scope reviews then classify the frozen
+  themes without seeing Moat claims. The report label for external-only themes
+  is **Not available from the 10-K**.
+- The exact cohort, eight-company human-validation set, themes, source-scope
+  decisions, Moat packets, judge prompt/model and audit seed remain private and
+  must be hash-bound before execution. Tier B is not yet implemented or run.
+
 ## Owner-decided open items — behavior deliberately unchanged
 
 - Candidate stage provenance remains `verified`, even though environment
@@ -203,5 +217,3 @@ specification.
   than Definitional difference.
 - Structured D&A rows remain in the comparable-coverage denominator.
 - Balance-sheet benchmark fields remain labelled TTM.
-- Tier B has no frozen rubric, moat/capital-allocation atomic-unit rule, or
-  frozen 24-ticker cohort hash. No Tier B judging is implemented or run.

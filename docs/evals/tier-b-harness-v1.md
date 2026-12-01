@@ -221,10 +221,11 @@ same bytes is safe. A changed freeze requires a separate private execution.
   skips common abbreviations and dotted initials, and strips list markers and
   reference tags. A statement ID binds the original statement hash, order,
   company, run and channel.
-- One- and two-character ticker symbols are redacted in explicit ticker
-  contexts. Case variants of company aliases are masked using context.
-  Resolved historical run IDs and bound provenance hashes are masked in
-  themes and claims. Ambiguous identity and
+- Exchange-qualified and explicitly labelled ticker symbols are redacted
+  case-insensitively. Short symbols require that ticker context. Case
+  variants of company aliases are masked using context. Bound filenames,
+  resolved historical run IDs, and provenance hashes are masked in themes
+  and claims. Ambiguous identity and
   restricted text cause the affected packet to abstain, as do invalid claim
   provenance and inconsistent cached statement text.
 - Audit sampling ranks unique eligible decisions using the frozen seed and
@@ -237,5 +238,5 @@ same bytes is safe. A changed freeze requires a separate private execution.
   sections. The allowlist includes recall denominators, judge agreement and
   unresolved counts, source shares, and paired comparisons. A protected cell
   suppresses its linked counts and rates. The same check covers counts that
-  can be recovered by subtracting totals across views and paired cohorts.
+  can be recovered by subtracting totals across views, cohorts, or runs.
   Unmatched claims have no precision denominator.

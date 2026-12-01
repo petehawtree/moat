@@ -255,7 +255,14 @@ def aggregate(rows, exclusions):
 
 VIEWS = ("full_benchmark", "addressable_10k")
 ENDPOINTS = ("lower", "upper")
-VIEW_COUNTS = ("eligible_themes", "scored_themes", "matches", "no_matches", "unresolved")
+VIEW_OUTCOMES = ("matches", "no_matches", "unresolved")
+VIEW_COUNTS = ("eligible_themes", "scored_themes", *VIEW_OUTCOMES)
+JUDGE_COUNTS = ("judge_agreement", "judge_unresolved")
+
+
+def _diagnostic_counts(channel):
+    keys = ("unmatched_moat_claims", "possible_contradictions", "same_edge_contradictions")
+    return (*keys, "insufficient_evidence") if channel in AI_TYPES else keys
 
 
 def _support(rows, contributes):
@@ -272,7 +279,7 @@ def _view_cells(rows, summary, view, *, paired):
     cells = {}
     for key in VIEW_COUNTS:
         support = _support(rows, lambda row: row[view][key] > 0)
-        if key in ("matches", "no_matches", "unresolved"):
+        if key in VIEW_OUTCOMES:
             support = min(support, _support(rows, lambda row: row[view]["scored_themes"] > row[view][key]))
         if key == "scored_themes" and not paired:
             support = min(support, _support(rows, lambda row: row[view]["eligible_themes"] > row[view][key]))
@@ -300,13 +307,10 @@ def _run_cells(rows, summary, channel, *, paired_views=None):
         scope_shares[label] = (summary["scope_shares"][label], support)
     agreement_support = min(_support(rows, lambda row: row["judge_agreement"] > 0),
                             _support(rows, lambda row: row["judge_unresolved"] > 0))
-    for key in ("judge_agreement", "judge_unresolved"):
+    for key in JUDGE_COUNTS:
         counts[key] = (summary[key], agreement_support)
     if not paired:
-        diagnostics = ["unmatched_moat_claims", "possible_contradictions", "same_edge_contradictions"]
-        if channel in AI_TYPES:
-            diagnostics.append("insufficient_evidence")
-        for key in diagnostics:
+        for key in _diagnostic_counts(channel):
             support = min(_support(rows, lambda row: bool(row[key])), _support(rows, lambda row: not row[key]))
             if key == "same_edge_contradictions":
                 support = min(support, _support(rows, lambda row: row["possible_contradictions"] > row[key]))
@@ -342,7 +346,7 @@ def _small_difference(*terms):
 def _protected_subtractions(rows, paired, paired_views):
     paired_companies = {row["company"] for row in paired}
     unpaired = [row for row in rows if row["company"] not in paired_companies]
-    for key in ("frozen_themes", "judge_agreement", "judge_unresolved"):
+    for key in ("frozen_themes", *JUDGE_COUNTS):
         if _support(unpaired, lambda row: row[key] > 0) < PUBLIC_DISCLOSURE_MIN_CELL:
             return True
     for label in SCOPE_LABELS.values():
@@ -364,6 +368,17 @@ def _protected_subtractions(rows, paired, paired_views):
             ((1, full), (-1, addressable), (-1, paired_full), (1, paired_addressable)),
         )
         if any(_small_difference(*terms) for terms in differences):
+            return True
+    return False
+
+
+def _protected_run_difference(rows_by_run, keys, *, view=None):
+    for key in keys:
+        baseline, candidate = (
+            {row["company"]: (row if view is None else row[view])[key] or 0 for row in rows_by_run[run]}
+            for run in RUNS
+        )
+        if _small_difference((1, candidate), (-1, baseline)):
             return True
     return False
 
@@ -397,6 +412,12 @@ def _public_section(grouped, section, channel):
                 changes[key] = (section["paired_delta"][view][key], support)
             result.setdefault("paired_delta", {})[view] = changes
     protected = any(_protected_subtractions(grouped[run], paired[run], by_view[run]) for run in RUNS)
+    protected |= _protected_run_difference(grouped, (*JUDGE_COUNTS, *_diagnostic_counts(channel)))
+    protected |= _protected_run_difference(paired, JUDGE_COUNTS)
+    if channel != DIAGNOSTIC:
+        for view in VIEWS:
+            protected |= _protected_run_difference(grouped, VIEW_OUTCOMES, view=view)
+            protected |= _protected_run_difference({run: by_view[run][view] for run in RUNS}, VIEW_OUTCOMES, view=view)
     return result, protected
 
 

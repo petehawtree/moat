@@ -21,7 +21,7 @@ from .evidence import evidence_for_review, index_run, read_review_filings
 from .judging import blind_exchange, import_judge, reconcile
 from .manifest import (
     ACCEPTED_MECHANICAL_SHA256, READY_PHASES, RESULT_FILES, bind, bound_json, file_hash, frozen_specs,
-    mechanical_roots, output_paths, private_path, snapshot_path, support_ref, validate_manifest,
+    mechanical_roots, output_paths, phase_artifacts, private_path, snapshot_path, support_ref, validate_manifest,
 )
 from .packets import build_packets, packet_plan, provenance_redactions, redactions, validate_packets
 from .report import (
@@ -208,9 +208,16 @@ def _verified_evidence(data, cohort):
     return verified
 
 
+def _packet_provenance(data, phase, *bindings):
+    # Later receipts and audit files must not change the blinded bytes.
+    phase_files = [data["artifacts"][key] for key in phase_artifacts(phase)]
+    return provenance_redactions(data["run_sets"], data["mechanical"], phase_files, bindings)
+
+
 def _snapshot_packets(data, cohort, indexes, repo):
     patterns = redactions(_names(data, cohort))
-    provenance = provenance_redactions(indexes, data["run_sets"])
+    inventory_binding = bound_json(data["artifacts"]["inventory"])
+    provenance = _packet_provenance(data, "scope_frozen", indexes, inventory_binding)
     packets = {}
     for run in RUNS:
         with _open_run(data["run_sets"][run]["database"]) as db:
@@ -316,7 +323,7 @@ def execute(action, data, repo, extra=None):
     patterns = redactions({company: names[company] + benchmark_names[company] for company in cohort})
     for run, packet in packets.items():
         validate_packets(packet, indexes[run], cohort)
-    provenance = provenance_redactions(indexes, data["run_sets"], packets)
+    provenance = _packet_provenance(data, "ready", indexes, source_inventory, packets)
     units, links = packet_plan(packets, themes, patterns, provenance=provenance)
     configuration = data["judging"]
     if action == "judge-exchange":

@@ -56,6 +56,7 @@ class RestrictedPacketText(TierBError):
 
 
 def redactions(names: dict[str, list[str]]) -> tuple[tuple[str, re.Pattern, bool], ...]:
+    qualified = []
     patterns = []
     for company, values in sorted(names.items()):
         for value in sorted(set(values), key=lambda name: (-len(name), name)):
@@ -67,14 +68,15 @@ def redactions(names: dict[str, list[str]]) -> tuple[tuple[str, re.Pattern, bool
         symbols = {company, company.replace("-", ".")}
         for variant in sorted(symbols):
             symbol = re.escape(variant)
-            if len(variant) < 3:
-                symbol = rf"(?:\$|(?i:{_EXCHANGE})\s*:\s*|(?i:ticker)(?:\s*[:=]\s*|\s+)){symbol}"
-            patterns.append((company, re.compile(rf"(?<!\w){symbol}(?!\w|[.-]\w)"), False))
-    return tuple(patterns)
+            contextual = rf"(?:\$|{_EXCHANGE}\s*:\s*|ticker(?:\s*[:=]\s*|\s+)){symbol}"
+            qualified.append((company, re.compile(rf"(?<!\w){contextual}(?!\w|[.-]\w)", re.I), False))
+            if len(variant) >= 3:
+                patterns.append((company, re.compile(rf"(?<!\w){symbol}(?!\w|[.-]\w)"), False))
+    return (*qualified, *patterns)
 
 
 def provenance_redactions(*bindings):
-    """Collect private IDs from the bound snapshots, resolved lineage, and packets."""
+    """Collect private IDs and filenames from the bound inputs."""
     identifiers = set()
 
     def collect(binding):
@@ -84,6 +86,8 @@ def provenance_redactions(*bindings):
                     continue
                 if (key in _PROVENANCE_FIELDS and nonempty(value)) or is_digest(value):
                     identifiers.add(value)
+                elif key in {"filename", "path", "local_path"} and nonempty(value):
+                    identifiers.add(Path(value).name)
                 elif key in _PROVENANCE_MAPS and isinstance(value, dict):
                     identifiers.update(item for item in value.values() if nonempty(item))
                 elif key == "reuse_chain" and isinstance(value, list):
@@ -96,7 +100,7 @@ def provenance_redactions(*bindings):
 
     collect(bindings)
     expressions = []
-    for value in sorted(identifiers, key=lambda item: (-len(item), item)):
+    for value in sorted(identifiers - {""}, key=lambda item: (-len(item), item)):
         token = re.escape(value)
         expressions.append(token if len(value) >= 8 else rf"(?<!\w){token}(?!\w)")
     if expressions:

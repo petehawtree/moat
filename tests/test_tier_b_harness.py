@@ -1344,12 +1344,15 @@ def _supported_public_rows(entrant_count):
             for index in range(24):
                 scored = (index < 9 or (run == "baseline" and 9 <= index < 14)
                           or (run == "candidate" and 14 <= index < 14 + entrant_count))
-                diagnostic = 1 if scored and index % 2 == 0 else 0
+                diagnostic_index = index + int(run == "candidate" and index < 9)
+                diagnostic = int(scored and diagnostic_index % 2 == 0)
+                unresolved_total = 3 + int(run == "candidate")
                 row = {"company": f"fixture-{index}", "run": run, "channel": channel,
                        "abstention": None if scored else "synthetic_abstention",
                        "frozen_themes": 15,
                        "scope_counts": {"available_from_10k": 9, "Not available from the 10-K": 3, "source_unclear": 3},
-                       "judge_agreement": 12 if scored else 0, "judge_unresolved": 3 if scored else 0,
+                       "judge_agreement": 15 - unresolved_total if scored else 0,
+                       "judge_unresolved": unresolved_total if scored else 0,
                        "one_sided_unresolved": 0,
                        "unmatched_moat_claims": diagnostic, "insufficient_evidence": diagnostic,
                        "possible_contradictions": 2 * diagnostic, "same_edge_contradictions": diagnostic,
@@ -1358,7 +1361,7 @@ def _supported_public_rows(entrant_count):
                     for view, eligible in (("full_benchmark", 15), ("addressable_10k", 9)):
                         outside = int(view == "full_benchmark")
                         matched = ((3 if run == "baseline" else 4) + outside) if scored else 0
-                        unresolved = (2 + outside) if scored else 0
+                        unresolved = (unresolved_total - 1 + outside) if scored else 0
                         row[view] = {"eligible_themes": eligible, "scored_themes": eligible if scored else 0,
                                      "matches": matched, "no_matches": eligible - matched - unresolved if scored else 0,
                                      "unresolved": unresolved,
@@ -1454,7 +1457,10 @@ def test_public_report_suppresses_subtraction_that_reveals_one_non_addressable_m
     rows = _supported_public_rows(5)
     for row in rows:
         if row["channel"] == "moat" and row["abstention"] is None:
-            matched = 5 if row["run"] == "baseline" or row["company"] == "fixture-0" else 4
+            if row["run"] == "baseline":
+                matched = 6
+            else:
+                matched = 5 if row["company"] == "fixture-0" else 4
             _set_match_count(row, "full_benchmark", matched)
 
     private = aggregate(rows, EXCLUSIONS)
@@ -1475,7 +1481,8 @@ def test_public_report_suppresses_subtraction_that_reveals_one_entrant_match():
         if row["channel"] != "moat" or row["abstention"] is not None:
             continue
         if row["run"] == "baseline":
-            _set_match_count(row, "full_benchmark", 5)
+            _set_match_count(row, "full_benchmark", 6)
+            _set_match_count(row, "addressable_10k", 4)
         elif int(row["company"].split("-")[-1]) < 9:
             _set_match_count(row, "full_benchmark", 4)
             _set_match_count(row, "addressable_10k", 2)
@@ -1493,6 +1500,55 @@ def test_public_report_suppresses_subtraction_that_reveals_one_entrant_match():
     public = projection["sections"]["moat"]
     assert public["candidate"]["full_benchmark"]["matches"] == "withheld_secondary_suppression"
     assert public["paired"]["candidate"]["full_benchmark"]["matches"] == "withheld_secondary_suppression"
+
+
+def test_public_report_suppresses_paired_cross_run_difference_supported_by_one_company():
+    rows = _supported_public_rows(5)
+    paired_companies = {f"fixture-{index}" for index in range(9)}
+    for row in rows:
+        if row["channel"] != "moat" or row["run"] != "candidate" or row["company"] not in paired_companies:
+            continue
+        unresolved = 3 + int(row["company"] == "fixture-0")
+        row["judge_unresolved"] = unresolved
+        row["judge_agreement"] = 15 - unresolved
+        for view, count in (("full_benchmark", unresolved), ("addressable_10k", unresolved - 1)):
+            row[view]["unresolved"] = count
+            _set_match_count(row, view, row[view]["matches"])
+
+    private = aggregate(rows, EXCLUSIONS)
+    paired = private["sections"]["moat"]["paired"]
+    assert paired["baseline"]["full_benchmark"]["unresolved"] == 27
+    assert paired["candidate"]["full_benchmark"]["unresolved"] == 28
+    projection = public_report(private, rows)
+    assert '"suppressed_lt_5"' not in json.dumps(projection)
+    for run in RUNS:
+        published = projection["sections"]["moat"]["paired"][run]
+        assert published["full_benchmark"]["unresolved"] == "withheld_secondary_suppression"
+        assert published["counts"]["judge_unresolved"] == "withheld_secondary_suppression"
+        assert published["full_benchmark"]["macro_upper"] == "withheld_secondary_suppression"
+
+
+def test_both_judge_exchanges_mask_bound_filenames_and_lowercase_qualified_tickers(scoped_packet_setup):
+    config, artifacts, private, previous = scoped_packet_setup
+    ready, _ = _freeze(config, artifacts, private, "ready", previous, _judge_config())
+    packets = {run: read_json(Path(artifacts[f"packet_{run}"])) for run in RUNS}
+    inventory = read_json(Path(artifacts["inventory"]))
+    assert any(row["filename"] == "AAA.json" for row in inventory["records"])
+    theme = {"ticker": "AAA", "section": "bull", "id": digest("synthetic-filename-theme"),
+             "text": "AAA.json records that NASDAQ: aaa expects repeat demand."}
+    packets["candidate"]["companies"]["AAA"]["bull_thesis"]["claims"][0]["text"] = (
+        "AAA.json lists NASDAQ: aaa and reports that IT spending rose."
+    )
+    patterns = redactions({"AAA": ["Synthetic AAA"], "IT": ["Synthetic IT"], "NDAQ": ["Nasdaq, Inc."]})
+    provenance = workflow._packet_provenance(ready, "ready", inventory, packets)
+    units, _ = packet_plan(packets, [theme], patterns, provenance=provenance)
+    for seed in ("1" * 64, "2" * 64):
+        exchange, _ = blind_exchange(units, seed)
+        serialized = json.dumps(exchange)
+        assert "aaa.json" not in serialized.lower()
+        assert "nasdaq: aaa" not in serialized.lower()
+        assert "[provenance] records that [company] expects repeat demand." in serialized
+        assert "[provenance] lists [company] and reports that IT spending rose." in serialized
 
 
 def test_judge_exchanges_mask_bound_origin_and_cache_key_in_source_text(synthetic_tier_b):

@@ -1,0 +1,15 @@
+{
+  "version": "tier-b-input-selection-v1",
+  "approval_status": "pending_owner_approval",
+  "narrative": {
+    "moat": "derived_labels.moat.reasoning_summary",
+    "management": "derived_labels.capital_allocation.summary",
+    "bear": "derived_labels.bears",
+    "bull": "derived_labels.bulls",
+    "risk": "derived_labels.risks"
+  },
+  "separate_moat_source_metric": "derived_labels.moat.assigned_sources",
+  "contradictions_only": "derived_labels.moat.explicitly_ruled_out",
+  "exclude_from_positive_recall": "derived_labels.moat.mentioned_but_not_assigned",
+  "run_sets": ["baseline", "candidate"]
+}

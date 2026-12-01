@@ -181,14 +181,18 @@ class ImmutableDatabase:
                 return False
         return True
 
-    def recompute_committee_bundle_key(self, ticker: str, valuation_run_id: str, quality_run_id: str) -> str | None:
+    def recompute_committee_bundle_key(
+        self, ticker: str, valuation_run_id: str, quality_run_id: str, *, ai_cache_keys: dict | None = None,
+    ) -> str | None:
         """Reproduce the profile-specific historical committee cache bundle."""
-        ai_rows = self.conn.execute(
-            "SELECT analysis_type, cache_key FROM ai_analysis WHERE ticker = ? AND is_current = 1 ORDER BY analysis_type",
-            (ticker,),
-        ).fetchall()
-        if len(ai_rows) != 4 or len({row["analysis_type"] for row in ai_rows}) != 4:
-            return None
+        if ai_cache_keys is None:
+            ai_rows = self.conn.execute(
+                "SELECT analysis_type, cache_key FROM ai_analysis WHERE ticker = ? AND is_current = 1 ORDER BY analysis_type",
+                (ticker,),
+            ).fetchall()
+            ai_cache_keys = {row["analysis_type"]: row["cache_key"] for row in ai_rows}
+            if len(ai_rows) != 4 or len(ai_cache_keys) != 4:
+                return None
         valuation_rows = [dict(row) for row in self.conn.execute(
             "SELECT method, scenario, intrinsic_value_low, intrinsic_value_high, current_price, "
             "margin_of_safety_pct, key_assumptions FROM valuations WHERE run_id = ? AND ticker = ?",
@@ -230,7 +234,7 @@ class ImmutableDatabase:
             )
             company_summary = None
         payload = {
-            "ai_cache_keys": {row["analysis_type"]: row["cache_key"] for row in ai_rows},
+            "ai_cache_keys": ai_cache_keys,
             "valuation": valuation_summary,
             "quant": quant_summary,
             "quality": (quality["composite_score"], quality["metrics_assessed"], quality["metrics_passed"]),

@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decisions",
+    "unmatched_claim_ids"
+  ],
+  "properties": {
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "theme_id",
+          "claim_id",
+          "decision",
+          "reason"
+        ],
+        "properties": {
+          "theme_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "claim_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision": {
+            "enum": [
+              "Match",
+              "No match",
+              "Unclear"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "same_material_proposition",
+              "equivalent_wording",
+              "same_mechanism_and_direction",
+              "topic_overlap_only",
+              "different_proposition",
+              "missing_material_mechanism",
+              "missing_material_direction_or_qualifier",
+              "contradicts_benchmark_theme",
+              "no_candidate_claim",
+              "benchmark_theme_ambiguous",
+              "moat_claim_ambiguous",
+              "relationship_ambiguous"
+            ]
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "decision": {
+                "const": "Match"
+              },
+              "reason": {
+                "enum": [
+                  "same_material_proposition",
+                  "equivalent_wording",
+                  "same_mechanism_and_direction"
+                ]
+              },
+              "claim_id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          },
+          {
+            "properties": {
+              "decision": {
+                "const": "Unclear"
+              },
+              "reason": {
+                "enum": [
+                  "benchmark_theme_ambiguous",
+                  "moat_claim_ambiguous",
+                  "relationship_ambiguous"
+                ]
+              },
+              "claim_id": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "properties": {
+              "decision": {
+                "const": "No match"
+              },
+              "reason": {
+                "enum": [
+                  "topic_overlap_only",
+                  "different_proposition",
+                  "missing_material_mechanism",
+                  "missing_material_direction_or_qualifier",
+                  "no_candidate_claim"
+                ]
+              },
+              "claim_id": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "properties": {
+              "decision": {
+                "const": "No match"
+              },
+              "reason": {
+                "const": "contradicts_benchmark_theme"
+              },
+              "claim_id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "unmatched_claim_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "uniqueItems": true
+    }
+  }
+}

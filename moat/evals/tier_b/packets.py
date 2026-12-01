@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from moat.committee.parser import extract_statements
+from moat.evals.constants import RUN_IDS
+from moat.evals.util import sha256_text
 
 from .contracts import AI_TYPES, CHANNELS, PERSONAS, RUNS, TierBError, digest, fields, identifier, is_digest, nonempty, require
+from .evidence import read_normalized_filing
 
 SEGMENTATION_VERSION = "tier-b-thesis-segments-v1"
 _REFS = re.compile(r"\[\s*refs\s*:[^\]]*\]", re.I)
@@ -22,6 +26,16 @@ _PATH = re.compile(
 )
 _CORPORATE_SUFFIX = re.compile(r"(?i)(?:[ ,]+(?:incorporated|inc\.?|corporation|corp\.?|limited|ltd\.?|plc|llc|co\.?))+$")
 _EXCHANGE = r"(?:NYSE(?: AMERICAN)?|NASDAQ|AMEX|NYSEARCA|OTC(?:QX|QB)?)"
+_RUN_IDENTITY = re.compile(
+    "|".join(re.escape(run_id) for runs in RUN_IDS.values() for run_id in runs.values())
+    + r"|\b(?:baseline|candidate)\s+(?:run|snapshot|committee)\b", re.I,
+)
+_GENERIC_TARGET_LEFT = re.compile(r"\b(?:price|sale[s]?|revenue|margin|growth|inflation)\s+$", re.I)
+_GENERIC_TARGET_RIGHT = re.compile(r"^\s+(?:price|market|margin|audience|range|date|return|company)\b", re.I)
+_DETERMINER_LEFT = re.compile(r"\b(?:the|a|their|its)\s+$", re.I)
+_COMPANY_LEFT = re.compile(r"\b(?:shares of|stock of|retailer|issuer|company|ticker)\s+$", re.I)
+_COMPANY_RIGHT = re.compile(r"^(?:[’']s\b|\s+(?:reported|announced|operates|posted|acquired|said|plans)\b)", re.I)
+_IDENTITY_MARKER = re.compile(r"\[(?:run|company|other company)\]")
 _ABBREVIATION = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|St|vs|approx|Inc|Corp|Ltd|Co|e\.g|i\.e)|(?:\b[A-Za-z]\.)+[A-Za-z])\.$", re.I)
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])[ \t]+(?=[\"“‘'(]*[A-Z0-9])")
 _PERSONA_TEXT_COLUMNS = {
@@ -37,20 +51,21 @@ class RestrictedPacketText(TierBError):
     """A statement contains private paths or evaluation metadata."""
 
 
-def redactions(names: dict[str, list[str]]) -> tuple[tuple[str, re.Pattern], ...]:
+def redactions(names: dict[str, list[str]]) -> tuple[tuple[str, re.Pattern, bool], ...]:
     patterns = []
     for company, values in sorted(names.items()):
         for value in sorted(set(values), key=lambda name: (-len(name), name)):
             for variant in dict.fromkeys((value, _CORPORATE_SUFFIX.sub("", value).strip())):
                 if len(variant) > 2:
-                    flags = 0 if re.fullmatch(r"\w+", variant) else re.I
-                    patterns.append((company, re.compile(r"(?<!\w)" + re.escape(variant) + r"(?!\w)", flags)))
+                    single_word = re.fullmatch(r"\w+", variant) is not None
+                    patterns.append((company, re.compile(r"(?<!\w)" + re.escape(variant) + r"(?!\w)", re.I),
+                                     single_word))
         symbols = {company, company.replace("-", ".")}
         for variant in sorted(symbols):
             symbol = re.escape(variant)
             if len(variant) < 3:
                 symbol = rf"(?:\$|(?i:{_EXCHANGE})\s*:\s*|(?i:ticker)(?:\s*[:=]\s*|\s+)){symbol}"
-            patterns.append((company, re.compile(rf"(?<!\w){symbol}(?!\w|[.-]\w)")))
+            patterns.append((company, re.compile(rf"(?<!\w){symbol}(?!\w|[.-]\w)"), False))
     return tuple(patterns)
 
 
@@ -59,9 +74,31 @@ def blind_text(text: str, company: str, patterns) -> str:
     sanitized = _REFS.sub("", text).strip()
     if _CONTROL.search(sanitized) or _PATH.search(sanitized) or "[refs:" in sanitized.lower():
         raise RestrictedPacketText("restricted metadata in Tier B packet text")
-    for owner, pattern in patterns:
-        sanitized = pattern.sub("[company]" if owner == company else "[other company]", sanitized)
-    require(nonempty(sanitized), "empty Tier B packet text after projection")
+    sanitized = _RUN_IDENTITY.sub("[run]", sanitized)
+    for owner, pattern, single_word in patterns:
+        marker = "[company]" if owner == company else "[other company]"
+        masked = list(_IDENTITY_MARKER.finditer(sanitized))
+
+        def substitute(match):
+            word = match[0]
+            if any(region.start() <= match.start() < region.end() for region in masked):
+                return word
+            if not single_word:
+                return marker
+            left, right = sanitized[:match.start()], sanitized[match.end():]
+            if _COMPANY_LEFT.search(left) or _COMPANY_RIGHT.match(right):
+                return marker
+            if word == "target" and (
+                _GENERIC_TARGET_LEFT.search(left) or _GENERIC_TARGET_RIGHT.match(right) or _DETERMINER_LEFT.search(left)
+            ):
+                return word
+            if not word.islower():
+                return marker
+            raise RestrictedPacketText("ambiguous company identity in Tier B packet text")
+
+        sanitized = pattern.sub(substitute, sanitized)
+    if not re.search(r"\w", _IDENTITY_MARKER.sub("", sanitized)):
+        raise RestrictedPacketText("Tier B text has no proposition after identity masking")
     return " ".join(sanitized.split())
 
 
@@ -88,14 +125,34 @@ def split_thesis(text: str) -> list[str]:
     return statements
 
 
-def _claims(conn, company, analysis_type, lineage, canonical, patterns):
+def _validate_anchors(conn, claim_id, documents, repo, filing_text):
+    anchors = conn.execute(
+        "SELECT accession_number, section_id, norm_version, doc_sha256, start_char, end_char, quote, quote_sha256 "
+        "FROM citations WHERE claim_id = ?", (claim_id,),
+    ).fetchall()
+    require(anchors, "missing asserted Tier B claim citation")
+    for anchor in anchors:
+        document = documents.get(tuple(anchor)[:4])
+        require(document is not None, "unbound Tier B claim citation")
+        path = repo / Path(document["local_path"])
+        key = (path, document["doc_sha256"], document["char_length"])
+        if key not in filing_text:
+            filing_text[key] = read_normalized_filing(path, document)
+        text = filing_text[key]
+        start, end, quote = (anchor[name] for name in ("start_char", "end_char", "quote"))
+        require(type(start) is int and type(end) is int and 0 <= start < end <= len(text) and isinstance(quote, str)
+                and text[start:end] == quote and sha256_text(quote) == anchor["quote_sha256"],
+                "invalid Tier B claim citation anchor")
+
+
+def _claims(conn, company, analysis_type, lineage, canonical, patterns, repo, filing_text):
     scope = (lineage["claims_run_id"], company, analysis_type)
     rows = conn.execute(
         "SELECT claim_id, claim_order, claim_text, assertion_status FROM analysis_claims "
         "WHERE run_id = ? AND ticker = ? AND analysis_type = ? ORDER BY claim_order",
         scope,
     ).fetchall()
-    documents = {(doc["accession_number"], doc["section_id"], doc["norm_version"], doc["doc_sha256"])
+    documents = {(doc["accession_number"], doc["section_id"], doc["norm_version"], doc["doc_sha256"]): doc
                  for doc in lineage["documents"]}
     require(rows and len({row["claim_order"] for row in rows}) == len(rows), "invalid Tier B claim order")
     assembled = []
@@ -106,11 +163,7 @@ def _claims(conn, company, analysis_type, lineage, canonical, patterns):
         require(status in ("asserted", "insufficient_evidence") and nonempty(row["claim_text"])
                 and type(row["claim_order"]) is int and row["claim_order"] > 0, "invalid Tier B claim row")
         if status == "asserted":
-            anchors = conn.execute(
-                "SELECT accession_number, section_id, norm_version, doc_sha256 FROM citations WHERE claim_id = ?",
-                (row["claim_id"],),
-            ).fetchall()
-            require(anchors and all(tuple(anchor) in documents for anchor in anchors), "unbound Tier B claim citation")
+            _validate_anchors(conn, row["claim_id"], documents, repo, filing_text)
             projected.append({"text": blind_text(row["claim_text"], canonical, patterns),
                               "order": row["claim_order"], "source_claim_id": row["claim_id"]})
             assembled.append(f"CLAIM: {row['claim_text']}")
@@ -165,9 +218,10 @@ def _statements(conn, company, canonical, lineage, patterns):
     return result
 
 
-def build_packets(conn, evidence: dict, patterns) -> dict:
+def build_packets(conn, evidence: dict, patterns, *, repo: Path) -> dict:
     """Build one run's private packets without reading benchmark theme files."""
     result = {}
+    filing_text = {}
     for company, row in sorted(evidence["companies"].items()):
         sections = {}
         ai_inputs = {}
@@ -179,7 +233,7 @@ def build_packets(conn, evidence: dict, patterns) -> dict:
                 else:
                     try:
                         content_hash, claims, insufficient = _claims(
-                            conn, row["database_ticker"], analysis_type, lineage, company, patterns,
+                            conn, row["database_ticker"], analysis_type, lineage, company, patterns, repo, filing_text,
                         )
                         ai_inputs[analysis_type] = {"content_sha256": content_hash, "claims": claims,
                                                     "insufficient_evidence": insufficient, "lineage": lineage}
@@ -253,24 +307,29 @@ def packet_plan(packets: dict, themes: list[dict], patterns) -> tuple[dict, list
                 if not selected:
                     continue
                 key = None
-                if "abstention" not in packet:
+                abstention = packet.get("abstention")
+                if abstention is None:
                     assignment_channel = "moat" if channel == "moat_sources" else channel
                     assignment_themes = selected
                     if assignment_channel == "moat":
                         assignment_themes = [theme for theme in themes if theme["ticker"] == company
                                              and theme["section"] in ("moat", "moat_sources")]
                     identity = packet["content_sha256"] if channel in AI_TYPES else packets[run]["runs"]["committee"]
-                    key = identifier(["tier-b-match-packet-v1", company, assignment_channel, identity])
-                    body = {"company": company, "channel": assignment_channel,
-                            "themes": [{"id": theme["id"], "text": blind_text(theme["text"], company, patterns)}
-                                       for theme in assignment_themes],
-                            "claims": [{"id": claim["id"], "text": blind_text(claim["text"], company, patterns)}
-                                       for claim in packet["claims"]]}
-                    require(key not in units or units[key] == body, "identical Tier B content has inconsistent claims")
-                    units[key] = body
+                    try:
+                        body = {"company": company, "channel": assignment_channel,
+                                "themes": [{"id": theme["id"], "text": blind_text(theme["text"], company, patterns)}
+                                           for theme in assignment_themes],
+                                "claims": [{"id": claim["id"], "text": blind_text(claim["text"], company, patterns)}
+                                           for claim in packet["claims"]]}
+                    except RestrictedPacketText:
+                        abstention = "restricted_text"
+                    else:
+                        key = identifier(["tier-b-match-packet-v1", company, assignment_channel, identity])
+                        require(key not in units or units[key] == body, "identical Tier B content has inconsistent claims")
+                        units[key] = body
                 links.append({"run": run, "company": company, "channel": channel, "bundle_id": packet["bundle_id"],
                               "unit": key, "theme_ids": [theme["id"] for theme in selected],
-                              "abstention": packet.get("abstention"),
+                              "abstention": abstention,
                               "insufficient_evidence": packet.get("insufficient_evidence", 0),
                               "committee_reused": (len(packet.get("lineage", {}).get("reuse_chain", [])) > 1
                                                    if channel in PERSONAS and key is not None else None)})

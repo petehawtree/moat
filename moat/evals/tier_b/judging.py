@@ -169,21 +169,26 @@ def _check_attempts(attempts, packet, judge, configuration):
 
 def import_judge(review, packets, crosswalk, configuration, judge_slot):
     """Verify an external judge session and preserve every terminal attempt."""
-    fields(review, "version judge_slot session model runtime entries")
+    fields(review, "version judge_slot session model runtime exchange_sha256 entries")
     judge = configuration["sessions"][judge_slot]
     require(review["version"] == "tier-b-judge-receipts-v1" and review["judge_slot"] == judge_slot
             and all(review[key] == judge[key] for key in ("session", "model", "runtime"))
-            and isinstance(review["entries"], list),
+            and review["exchange_sha256"] == digest(packets)
+            and isinstance(review["entries"], list) and len(review["entries"]) == len(packets),
             "Tier B judge provenance does not match manifest")
-    packet_map = {digest(packet): packet for packet in packets}
     results = {}
-    for entry in review["entries"]:
+    requests = set()
+    for entry, packet in zip(review["entries"], packets, strict=True):
         fields(entry, "packet_sha256 attempts")
-        key = entry["packet_sha256"]
-        require(is_digest(key) and key in packet_map and key in crosswalk and crosswalk[key].unit_id not in results,
-                "unknown or duplicate Tier B attempted packet")
+        key = digest(packet)
+        require(entry["packet_sha256"] == key and key in crosswalk and crosswalk[key].unit_id not in results,
+                "Tier B receipts are outside the bound exchange order")
         binding = crosswalk[key]
-        valid, metadata = _check_attempts(entry["attempts"], packet_map[key], judge, configuration)
+        valid, metadata = _check_attempts(entry["attempts"], packet, judge, configuration)
+        for attempt in metadata:
+            request = attempt["request_id"]
+            require(request not in requests, "duplicate Tier B judge request ID")
+            requests.add(request)
         if valid is not None:
             # Only validated wire IDs can reach the private stable-ID crosswalk.
             valid = {

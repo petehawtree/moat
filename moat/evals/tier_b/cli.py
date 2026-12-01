@@ -9,7 +9,7 @@ from moat.evals.errors import EvalHarnessError
 from moat.evals.util import path_is_within
 
 from .contracts import TierBError, read_json, require
-from .manifest import build_manifest, private_path
+from .manifest import build_manifest, mechanical_roots, private_path
 from .workflow import execute, prepare, verify_review_freeze, write_once
 
 REPO = Path(__file__).resolve().parents[3]
@@ -43,11 +43,12 @@ def manifest_main():
         config = args.config.resolve()
         require(not path_is_within(config, REPO), "Tier B configuration is inside the repository")
         data = build_manifest(read_json(config), REPO)
-        private_path(config, REPO, Path(data["mechanical"]["path"]).parent)
+        protected = mechanical_roots(data, Path(data["mechanical"]["path"]))
+        private_path(config, REPO, protected)
         verify_review_freeze(data, REPO)
         out = args.out.absolute()
         require(out.resolve() == out, "Tier B manifest output must be canonical")
-        private_path(out, REPO, Path(data["mechanical"]["path"]).parent)
+        private_path(out, REPO, protected)
         require(not path_is_within(out, Path(data["benchmark_directory"]))
                 and out != Path(data["outputs"]["public_report"]), "Tier B manifest output overlaps protected storage")
         write_once(out, data)
@@ -71,7 +72,7 @@ def workflow_main():
             prepare(data, REPO)
         else:
             require(isinstance(data, dict) and "mechanical" in data, "Tier B manifest is missing")
-            private_path(path, REPO, Path(data["mechanical"]["path"]).parent)
+            private_path(path, REPO, mechanical_roots(data, Path(data["mechanical"]["path"])))
             execute(args.action, data, REPO, args.extra)
 
     return _run(run)

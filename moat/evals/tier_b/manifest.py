@@ -20,7 +20,7 @@ from .judging import OUTPUT_SCHEMA
 
 VERSION = "tier-b-manifest-v1"
 MANIFEST_KEYS = ("version mode status specs mechanical run_sets benchmark_directory artifacts profile "
-                 "judging harness outputs previous")
+                 "judging harness outputs previous mechanical_output_roots")
 ACCEPTED_MECHANICAL_SHA256 = "b215c82866369a1f8f4faf422c995210e29dc7d2521568ba83d1f7da1ea6eb15"
 SPECS = {
     "base": ("v1", "eval-spec-v1.md", "76ad487b10f1e114ff4ccd01247a110821cb495de43ed618f9b32f4a5a1163d6"),
@@ -44,7 +44,8 @@ PHASES = {
     "ready": ("packet_baseline", "packet_candidate"),
     "judged": ("judge_1", "judge_2"),
     "sampled": ("consensus", "sample"),
-    "validated": ("human_decisions",),
+    "human_frozen": ("human_decisions",),
+    "validated": ("human_expansion",),
 }
 RESULT_FILES = {"company_summary": "company-summary.json", "private_summary": "summary.json", "receipt": "receipt.json"}
 READY_PHASES = tuple(PHASES)[3:]
@@ -88,7 +89,7 @@ def bound_json(value):
     return read_json(_reference(value), value["sha256"])
 
 
-def _database(value):
+def snapshot_path(value):
     path = _reference(value, "path sha256 profile")
     require(path.name.lower() != "moat.db" and path.suffix.lower() in (".db", ".sqlite", ".sqlite3"),
             "Tier B requires a named immutable snapshot")
@@ -98,6 +99,11 @@ def _database(value):
                 "Tier B snapshot is mutable, missing or has SQLite sidecars")
     except OSError:
         raise TierBError("Tier B snapshot cannot be verified") from None
+    return path
+
+
+def _database(value):
+    path = snapshot_path(value)
     require(file_hash(path) == value["sha256"], "Tier B snapshot hash mismatch")
     return path
 
@@ -150,22 +156,40 @@ def _judging(value, repo):
             "invalid or reused Tier B deterministic seed")
 
 
-def private_path(path, repo, accepted_directory):
-    require(not path_is_within(path, repo) and not path_is_within(path, accepted_directory),
+def mechanical_roots(data, mechanical):
+    roots = data["mechanical_output_roots"]
+    require(isinstance(roots, list) and bool(roots) and all(nonempty(value) for value in roots)
+            and roots == sorted(set(roots)), "invalid Tier B protected mechanical output roots")
+    declared = {path_value(value) for value in roots}
+    require(all(root.is_dir() for root in declared), "Tier B protected mechanical output root is missing")
+    return declared | {mechanical.parent}
+
+
+def private_path(path, repo, accepted_roots):
+    require(not path_is_within(path, repo) and not any(path_is_within(path, root) for root in accepted_roots),
             "Tier B private path overlaps protected storage")
 
 
-def output_paths(private, public, repo, mechanical, protected):
-    accepted = mechanical.parent
-    private_path(private, repo, accepted)
-    require(not path_is_within(public, private) and not path_is_within(public, accepted)
-            and not path_is_within(accepted, private), "Tier B output directories overlap")
+def output_paths(private, public, repo, accepted_roots, protected):
+    private_path(private, repo, accepted_roots)
+    require(not path_is_within(public, private) and not any(
+        path_is_within(public, root) or path_is_within(root, public) or path_is_within(root, private)
+        for root in accepted_roots
+    ), "Tier B output directories overlap protected storage")
+    protected_ids = {_file_identity(path) for path in protected if path.is_file()}
     for item in protected:
         require(public != item and not path_is_within(item, public), "Tier B public output overlaps an input")
+    require(not public.is_file() or _file_identity(public) not in protected_ids, "Tier B public output aliases an input")
     for target in (*RESULT_FILES.values(), "review-input.json", "judge-1-exchange.json", "judge-2-exchange.json"):
         output = private / target
-        require(not output.is_symlink() and output.resolve() == output and output not in protected,
+        require(not output.is_symlink() and output.resolve() == output and output not in protected
+                and (not output.is_file() or _file_identity(output) not in protected_ids),
                 "Tier B private output overlaps an input")
+
+
+def _file_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino
 
 
 def validate_manifest(data, repo: Path, *, verify_git=True):
@@ -181,6 +205,7 @@ def validate_manifest(data, repo: Path, *, verify_git=True):
     require(data["specs"] == frozen_specs(repo), "Tier B frozen specification bindings differ")
 
     mechanical_path = verified_ref(data["mechanical"])
+    accepted_roots = mechanical_roots(data, mechanical_path)
     mechanical = bound_json(data["mechanical"])
     validate_mechanical(mechanical)
     authoritative = data["mode"] == "authoritative"
@@ -203,15 +228,17 @@ def validate_manifest(data, repo: Path, *, verify_git=True):
     require(not paths["baseline"].samefile(paths["candidate"]), "Tier B snapshots alias each other")
 
     directory = path_value(data["benchmark_directory"])
-    private_path(directory, repo, mechanical_path.parent)
+    private_path(directory, repo, accepted_roots)
     require(directory.is_dir(), "Tier B benchmark directory is missing")
     artifacts = fields(data["artifacts"], " ".join(expected), "Tier B artifacts are incomplete for execution status")
     artifact_paths = []
     for ref in artifacts.values():
         item = verified_ref(ref)
-        private_path(item, repo, mechanical_path.parent)
+        private_path(item, repo, accepted_roots)
         artifact_paths.append(item)
-    require(len(set(artifact_paths)) == len(artifact_paths), "Tier B artifact paths must be distinct")
+    distinct = [mechanical_path, *paths.values(), *artifact_paths]
+    require(len({_file_identity(path) for path in distinct}) == len(distinct),
+            "Tier B artifact files must be distinct")
     require(not any(path_is_within(path, directory) for path in artifact_paths),
             "Tier B artifacts overlap the source record directory")
     _reference(data["profile"])
@@ -221,9 +248,10 @@ def validate_manifest(data, repo: Path, *, verify_git=True):
     fields(approval, "approved_by profile_sha256")
     require(approval == {"approved_by": "Pete", "profile_sha256": data["profile"]["sha256"]},
             "Tier B input-selection profile requires owner approval")
-    cohort = cohort_file(read_bytes(Path(artifacts["cohort"]["path"])), 24)
-    human = cohort_file(read_bytes(Path(artifacts["human_cohort"]["path"])), 8)
-    excluded = cohort_file(read_bytes(Path(artifacts["exclusions"]["path"])), 2)
+    cohort, human, excluded = (
+        cohort_file(read_bytes(Path(artifacts[key]["path"]), artifacts[key]["sha256"]), count)
+        for key, count in (("cohort", 24), ("human_cohort", 8), ("exclusions", 2))
+    )
     require(set(human) <= set(cohort) and not set(excluded) & set(cohort), "inconsistent Tier B cohort bindings")
 
     if phase in READY_PHASES:
@@ -245,8 +273,8 @@ def validate_manifest(data, repo: Path, *, verify_git=True):
     require(not path_is_within(private, directory) and not path_is_within(directory, private)
             and not path_is_within(public, directory), "Tier B output overlaps benchmark storage")
     protected = [mechanical_path, directory, *artifact_paths, *paths.values()]
-    output_paths(private, public, repo, mechanical_path, protected)
-    _validate_history(data, repo, mechanical_path.parent)
+    output_paths(private, public, repo, accepted_roots, protected)
+    _validate_history(data, repo, accepted_roots)
     return cohort, human, excluded
 
 
@@ -254,20 +282,21 @@ def current_runtime():
     return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "platform": platform.platform()}
 
 
-def _validate_history(data, repo, accepted_directory):
+def _validate_history(data, repo, accepted_roots):
     stages = tuple(PHASES)
     position = stages.index(data["status"])
     cursor = data
     while position:
         binding = cursor["previous"]
         path = _reference(binding)
-        private_path(path, repo, accepted_directory)
+        private_path(path, repo, accepted_roots)
         require(not path_is_within(path, Path(data["benchmark_directory"]))
                 and path != Path(data["outputs"]["public_report"]), "Tier B history overlaps protected storage")
         previous = fields(bound_json(binding), MANIFEST_KEYS)
         position -= 1
         require(previous["status"] == stages[position], "Tier B phase history is out of order")
-        invariant = ("version", "mode", "specs", "mechanical", "run_sets", "benchmark_directory", "profile", "outputs")
+        invariant = ("version", "mode", "specs", "mechanical", "run_sets", "benchmark_directory", "profile", "outputs",
+                     "mechanical_output_roots")
         require(all(previous[key] == data[key] for key in invariant), "Tier B phase history changes frozen bindings")
         harness = fields(previous["harness"], "git_commit git_dirty timestamp runtime")
         require(all(harness[key] == data["harness"][key] for key in ("git_commit", "git_dirty", "runtime")),
@@ -283,7 +312,8 @@ def _validate_history(data, repo, accepted_directory):
 
 def build_manifest(config, repo: Path):
     """Build a fully bound snapshot for a specific completed phase."""
-    fields(config, "mode status mechanical baseline_db candidate_db benchmark_directory artifacts judging outputs previous")
+    fields(config, "mode status mechanical baseline_db candidate_db benchmark_directory artifacts judging outputs previous "
+                   "mechanical_output_roots")
     phase = config["status"]
     fields(config["artifacts"], " ".join(phase_artifacts(phase)))
     mechanical = bind(path_value(config["mechanical"]))
@@ -297,7 +327,8 @@ def build_manifest(config, repo: Path):
         judging = {**judging, **{name: support_ref(repo, name) for name in ("prompt", "schema")}, "retry": RETRY_POLICY}
     git_commit, git_dirty = _git_state(repo)
     data = {"version": VERSION, "mode": config["mode"], "status": phase, "specs": frozen_specs(repo),
-            "mechanical": mechanical, "run_sets": run_sets, "benchmark_directory": config["benchmark_directory"],
+            "mechanical": mechanical, "mechanical_output_roots": config["mechanical_output_roots"],
+            "run_sets": run_sets, "benchmark_directory": config["benchmark_directory"],
             "artifacts": {key: bind(path_value(value)) for key, value in config["artifacts"].items()},
             "profile": support_ref(repo, "profile"), "judging": judging,
             "harness": {"git_commit": git_commit, "git_dirty": git_dirty,

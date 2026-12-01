@@ -15,17 +15,20 @@ from moat.analysis.persist import compute_bundle_key
 from moat.evals.constants import RUN_IDS
 from moat.evals.database import ImmutableDatabase
 from moat.evals.manifest import build_manifest as mechanical_manifest
-from moat.evals.tier_b import cli
-from moat.evals.tier_b.benchmark import VERSION as PROFILE_VERSION, cohort_file, inventory, normalize_record
+from moat.evals.tier_b import cli, manifest as tier_b_manifest, workflow
+from moat.evals.tier_b.benchmark import VERSION as PROFILE_VERSION, cohort_file, freeze_themes, inventory, normalize_record
 from moat.evals.tier_b.contracts import RUNS
 from moat.evals.tier_b.contracts import CHANNELS, TierBError, decode_json, digest, identifier, read_json
-from moat.evals.tier_b.evidence import NO_EVIDENCE, index_documents, index_run
+from moat.evals.tier_b.evidence import NO_EVIDENCE, evidence_for_review, index_documents, index_run
 from moat.evals.tier_b.judging import REASONS, _check_attempts, blind_exchange, import_judge, reconcile, validate_output
-from moat.evals.tier_b.manifest import build_manifest, file_hash, support_ref, validate_manifest
+from moat.evals.tier_b.manifest import bind, build_manifest, file_hash, support_ref, validate_manifest
 from moat.evals.tier_b.packets import (
     SEGMENTATION_VERSION, blind_text, build_packets, packet_plan, redactions, split_thesis, validate_packets,
 )
-from moat.evals.tier_b.report import aggregate, audit_sample, company_rows, public_report, verify_human
+from moat.evals.tier_b.report import (
+    aggregate, audit_sample, company_rows, public_report, verify_expansion_cohort, verify_human_expansion,
+    verify_initial_human,
+)
 from moat.evals.tier_b.reviews import source_consensus
 from moat.evals.tier_b.workflow import execute, prepare, verify_review_freeze, write_once
 from moat.evals.util import sha256_text
@@ -135,8 +138,8 @@ def _add_tier_b_tables(path, run):
             if status == "asserted":
                 conn.execute(
                     "INSERT INTO citations (claim_id,accession_number,section_id,doc_sha256,norm_version,start_char,"
-                    "end_char,quote,quote_sha256,prefix,suffix,created_at) VALUES (?,?,?,?,?,0,1,'x',?,'','',?)",
-                    (inserted.lastrowid, "filing-old", "item_1", doc_hashes[0], norm, digest("x"), START),
+                    "end_char,quote,quote_sha256,prefix,suffix,created_at) VALUES (?,?,?,?,?,0,1,'f',?,'','',?)",
+                    (inserted.lastrowid, "filing-old", "item_1", doc_hashes[0], norm, sha256_text("f"), START),
                 )
     db = ImmutableDatabase(path, f"{run}-v1")
     db._conn = conn
@@ -152,7 +155,8 @@ def _add_tier_b_tables(path, run):
     )
     conn.execute(
         "INSERT INTO committee_verdicts (run_id,ticker,bear_analyst_view,quality_analyst_view,investment_thesis,"
-        "cache_key,created_at) VALUES ('prior-committee','AAA',?,?,?,?,?)", (bear, quality, thesis, committee_cache, START),
+        "cache_key,created_at,ai_claims_run_ids) VALUES ('prior-committee','AAA',?,?,?,?,?,?)",
+        (bear, quality, thesis, committee_cache, START, claims),
     )
     if run == "candidate":
         conn.execute("ALTER TABLE ai_analysis DROP COLUMN citations")
@@ -177,7 +181,10 @@ def synthetic_tier_b(tmp_path, synthetic_inputs):
     for index, company in enumerate((*COHORT, *EXCLUSIONS)):
         write_once(source / f"{company}.json", _source_record(company, index))
     private = tmp_path / "tier-b-output"
+    accepted_outputs = tmp_path / "accepted-outputs"
+    accepted_outputs.mkdir()
     config = {"mode": "development", "mechanical": str(accepted), "benchmark_directory": str(source),
+              "mechanical_output_roots": [str(accepted_outputs)],
               "baseline_db": str(baseline), "candidate_db": str(candidate),
               "outputs": {"private_directory": str(private), "public_report": str(tmp_path / "public.json")}}
     selections = {}
@@ -227,7 +234,7 @@ def _output(packet, decision=NO_MATCH):
 def _attempt(packet, judge, prompt, index, outcome, response):
     return {**{key: judge[key] for key in ("model", "runtime")}, "attempt": index, "timestamp": FINISH,
             "packet_sha256": digest(packet), "prompt_sha256": prompt, "outcome": outcome,
-            "request_id": f"synthetic-{index}", "response": response}
+            "request_id": f"synthetic-{digest(packet)}-{index}", "response": response}
 
 
 @pytest.fixture
@@ -300,7 +307,8 @@ def test_judge_exchange_rejects_packet_edits_bound_by_ready_manifest(scoped_pack
     assert not (private / "judge-1-exchange.json").exists()
 
 
-def test_synthetic_end_to_end_respects_order_and_roles(scoped_packet_setup):
+@pytest.fixture
+def sampled_packet_setup(scoped_packet_setup):
     config, artifacts, private, previous = scoped_packet_setup
     judging = _judge_config()
     data, previous = _freeze(config, artifacts, private, "ready", previous, judging)
@@ -323,7 +331,7 @@ def test_synthetic_end_to_end_respects_order_and_roles(scoped_packet_setup):
         packet_records = [{"packet_sha256": digest(packet), "attempts": [
             _attempt(packet, judge, data["judging"]["prompt"]["sha256"], 1, "valid", json.dumps(_output(packet)))]}
             for packet in exchange]
-        receipts = {"version": "tier-b-judge-receipts-v1", "judge_slot": slot, **judge, "entries": packet_records}
+        receipts = {"version": "tier-b-judge-receipts-v1", "judge_slot": slot, **judge, "exchange_sha256": digest(exchange), "entries": packet_records}
         file = private / f"{slot}-receipts.json"
         write_once(file, receipts)
         artifacts[slot] = str(file)
@@ -345,17 +353,32 @@ def test_synthetic_end_to_end_respects_order_and_roles(scoped_packet_setup):
     consensus = read_json(private / "consensus.json")["units"]
     scope = {(row["theme_id"], row["bundle_id"]): row["decision"]
              for row in read_json(private / "scope-consensus.json")["decisions"]}
+    return config, artifacts, private, data, previous, sample, consensus, scope
+
+
+def _initial_review(private, sample, consensus, scope, *, systematic_defect=False):
     records = []
     for item in sample["decisions"]:
         action = (scope[(item["theme_id"], item["scope_id"])] if item["kind"] == "source_scope" else
                   next(row["decision"] for row in consensus[item["scope_id"]]["decisions"]
                        if row["theme_id"] == item["theme_id"]))
         records.append({"id": item["id"], "decision": action, "reason": "Synthetic agreement.", "claim_id": None})
+    return {"version": "tier-b-human-review-v1", "reviewer": "synthetic human",
+            "session": "human", "sample_sha256": file_hash(private / "sample.json"),
+            "systematic_defect": systematic_defect, "decisions": records}
+
+
+def test_synthetic_end_to_end_respects_order_and_roles(sampled_packet_setup):
+    config, artifacts, private, _, previous, sample, consensus, scope = sampled_packet_setup
+    judging = _judge_config()
     human_path = private / "human-decisions.json"
-    write_once(human_path, {"version": "tier-b-human-review-v1", "reviewer": "synthetic human",
-                            "session": "human", "sample_sha256": file_hash(private / "sample.json"),
-                            "systematic_defect": False, "expansion_cohort": [], "decisions": records})
+    write_once(human_path, _initial_review(private, sample, consensus, scope))
     artifacts["human_decisions"] = str(human_path)
+    _, previous = _freeze(config, artifacts, private, "human_frozen", previous, judging)
+    expansion = private / "human-expansion.json"
+    write_once(expansion, {"version": "tier-b-human-expansion-v1", "initial_sha256": file_hash(human_path),
+                           "expansion_cohort": [], "decisions": []})
+    artifacts["human_expansion"] = str(expansion)
     data, _ = _freeze(config, artifacts, private, "validated", previous, judging)
     execute("report", data, REPO_ROOT)
     report = read_json(private / "summary.json")
@@ -451,8 +474,8 @@ def test_lineage_packets_deduplicate_and_use_only_selected_statement_text(synthe
             assert row["analysis"]["moat"]["claims_run_id"] == "root"
             assert [d["filing_document_id"] for d in row["analysis"]["moat"]["documents"]] == [1, 2]
             assert {d["form_type"] for d in row["analysis"]["moat"]["documents"]} == {"10-K"}
-            packets[run] = build_packets(db.conn, evidence, patterns)
-            assert packets[run] == build_packets(db.conn, evidence, patterns)
+            packets[run] = build_packets(db.conn, evidence, patterns, repo=REPO_ROOT)
+            assert packets[run] == build_packets(db.conn, evidence, patterns, repo=REPO_ROOT)
             validate_packets(packets[run], evidence, COHORT)
             channels = packets[run]["companies"]["AAA"]
             assert channels["moat"]["claims"][0]["text"] == "[company] locks in repeat demand."
@@ -766,21 +789,23 @@ def test_human_expansion_preserves_machine_records():
         observed.append({"id": item["id"], "decision": decision, "reason": "synthetic",
                          "claim_id": alias if decision == "Match" else None})
     record = {"version": "tier-b-human-review-v1", "reviewer": "synthetic", "session": "human-synthetic",
-              "sample_sha256": PROMPT_HASH, "systematic_defect": True, "expansion_cohort": [], "decisions": observed}
+              "sample_sha256": PROMPT_HASH, "systematic_defect": True, "decisions": observed}
+    initial, needed = verify_initial_human(record, sample, consensus, scope, PROMPT_HASH, claim_aliases)
+    assert needed
     with pytest.raises(TierBError, match="expansion"):
-        verify_human(record, sample, sample, consensus, scope, PROMPT_HASH,
-                     cohort=COHORT, human_cohort=("AAA",), claim_aliases=claim_aliases)
-    record["expansion_cohort"] = list(COHORT[1:9])
+        verify_expansion_cohort([], needed, COHORT, ("AAA",))
+    companies = list(COHORT[1:9])
+    verify_expansion_cohort(companies, needed, COHORT, ("AAA",))
+    expansion = {"version": "tier-b-human-expansion-v1", "initial_sha256": digest(record),
+                 "expansion_cohort": companies, "decisions": []}
     baseline = deepcopy(consensus)
-    audited = verify_human(record, sample, sample, consensus, scope, PROMPT_HASH,
-                           cohort=COHORT, human_cohort=("AAA",), claim_aliases=claim_aliases)
+    audited = verify_human_expansion(expansion, digest(record), initial, [], consensus, scope, claim_aliases)
     assert audited["expanded"] and audited["counts"]["match"]["audited"] == 3
     assert consensus == baseline
     match = next(item for item in observed if item["decision"] == "Match")
     match["claim_id"] = digest("synthetic human match")
     with pytest.raises(TierBError, match="unknown Tier B human claim alias"):
-        verify_human(record, sample, sample, consensus, scope, PROMPT_HASH,
-                     cohort=COHORT, human_cohort=("AAA",), claim_aliases=claim_aliases)
+        verify_initial_human(record, sample, consensus, scope, PROMPT_HASH, claim_aliases)
 
 
 def test_exchange_ids_are_opaque_to_public_cohort_and_run_inputs():
@@ -829,7 +854,7 @@ def test_independent_ids_translate_match_contradiction_and_unmatched_for_consens
         ], "unmatched_claim_ids": [claims[opposing_claim]]}
         bad_wire = deepcopy(wire)
         bad_wire["decisions"][0]["theme_id"] = matched_theme
-        receipt = {"version": "tier-b-judge-receipts-v1", "judge_slot": slot, **judge, "entries": [
+        receipt = {"version": "tier-b-judge-receipts-v1", "judge_slot": slot, **judge, "exchange_sha256": digest(packets), "entries": [
             {"packet_sha256": packet_hash, "attempts": [
                 _attempt(packet, judge, PROMPT_HASH, 1, "schema_invalid", json.dumps(bad_wire)),
                 _attempt(packet, judge, PROMPT_HASH, 2, "valid", json.dumps(wire)),
@@ -868,7 +893,7 @@ def test_snapshot_staleness_is_private_metadata_not_a_historical_gate(synthetic_
     db_path.chmod(0o444)
     with ImmutableDatabase(db_path, "baseline-v1") as db:
         index = index_run(db, "baseline", COHORT)
-        packets = build_packets(db.conn, index, redactions(NAMES))
+        packets = build_packets(db.conn, index, redactions(NAMES), repo=REPO_ROOT)
     ai = index["companies"]["AAA"]["analysis"]["moat"]
     assert ai["analysis_run_id"] == "reused-2"
     assert ai["stale_at_snapshot"] == {"reused-2": True, "reused-1": False, "root": False}
@@ -896,7 +921,7 @@ def test_committee_provenance_abstentions_preserve_independent_ai(synthetic_tier
     db_path.chmod(0o444)
     with ImmutableDatabase(db_path, "baseline-v1") as db:
         index = index_run(db, "baseline", COHORT)
-        packets = build_packets(db.conn, index, redactions(NAMES))
+        packets = build_packets(db.conn, index, redactions(NAMES), repo=REPO_ROOT)
     candidate = packets["companies"]["AAA"]
     assert all(candidate[channel]["abstention"] == expected for channel in ("bear", "management_quality", "bull_thesis"))
     assert candidate["moat"]["claims"] and candidate["moat"]["lineage"]["claims_run_id"] == "root"
@@ -918,7 +943,7 @@ def test_bad_thesis_abstains_without_suppressing_other_channels(synthetic_tier_b
     db_path.chmod(0o444)
     with ImmutableDatabase(db_path, "candidate-v1") as db:
         evidence = index_run(db, "candidate", COHORT)
-        packets = build_packets(db.conn, evidence, redactions(NAMES))
+        packets = build_packets(db.conn, evidence, redactions(NAMES), repo=REPO_ROOT)
         validate_packets(packets, evidence, COHORT)
     company = packets["companies"]["AAA"]
     assert company["bull_thesis"]["abstention"] == expected
@@ -940,7 +965,7 @@ def test_bad_ai_claim_packet_abstains_without_aborting_other_channels(synthetic_
     db_path.chmod(0o444)
     with ImmutableDatabase(db_path, "baseline-v1") as db:
         evidence = index_run(db, "baseline", COHORT)
-        packets = build_packets(db.conn, evidence, redactions(NAMES))
+        packets = build_packets(db.conn, evidence, redactions(NAMES), repo=REPO_ROOT)
         validate_packets(packets, evidence, COHORT)
     company = packets["companies"]["AAA"]
     assert all(company[channel]["abstention"] == "invalid_claim_provenance"
@@ -974,8 +999,8 @@ def _add_bbb_ai(conn, committee_run, combined):
     conn.execute(
         "INSERT INTO citations (claim_id,accession_number,section_id,doc_sha256,norm_version,start_char,end_char,"
         "quote,quote_sha256,prefix,suffix,created_at) SELECT ?,'filing-bbb',section_id,doc_sha256,norm_version,"
-        "0,1,'x',?,'','',? FROM filing_documents WHERE filing_document_id=4",
-        (inserted.lastrowid, digest("x"), START),
+        "0,1,'f',?,'','',? FROM filing_documents WHERE filing_document_id=4",
+        (inserted.lastrowid, sha256_text("f"), START),
     )
     conn.execute(
         "INSERT INTO analysis_attempts (run_id,ticker,accession_number,model_id,prompt_sha256,protocol_version,"
@@ -1011,10 +1036,397 @@ def test_missing_verdict_preserves_ai_from_production_shaped_cache(synthetic_tie
     db_path.chmod(0o444)
     with ImmutableDatabase(db_path, "candidate-v1") as db:
         evidence = index_run(db, "candidate", COHORT)
-        packets = build_packets(db.conn, evidence, redactions(NAMES))
+        packets = build_packets(db.conn, evidence, redactions(NAMES), repo=REPO_ROOT)
     company = packets["companies"]["BBB"]
     assert company["bear"]["abstention"] == "missing_verdict"
     assert company["moat"]["claims"][0]["text"] == "[company] has repeat demand."
     ai = company["moat"]["lineage"]
     assert ai["reuse_chain"] == [committee_run if combined else "bbb-copy", "bbb-original"]
     assert [doc["filing_document_id"] for doc in ai["documents"]] == [4, 5]
+
+
+def test_reconciliation_rejects_receipts_for_edited_packets(scoped_packet_setup):
+    config, artifacts, private, previous = scoped_packet_setup
+    path = Path(artifacts["packet_baseline"])
+    altered = read_json(path)
+    altered["companies"]["AAA"]["bull_thesis"]["claims"][0]["text"] = "Edited synthetic statement."
+    path.write_text(json.dumps(altered), encoding="utf-8")
+    judging = _judge_config()
+    ready, previous = _freeze(config, artifacts, private, "ready", previous, judging)
+    with pytest.raises(TierBError, match="packet content differs"):
+        execute("judge-exchange", ready, REPO_ROOT, "judge_1")
+    packets = {run: read_json(Path(artifacts[f"packet_{run}"])) for run in RUNS}
+    themes = read_json(Path(artifacts["atomic_themes"]))
+    units, _ = packet_plan(packets, themes, redactions({company: [f"Synthetic {company}"] for company in COHORT}))
+    for slot, judge in judging["sessions"].items():
+        exchange, _ = blind_exchange(units, judging["shuffle_seeds"][slot])
+        write_once(private / f"{slot.replace('_', '-')}-exchange.json", exchange)
+        receipts = private / f"{slot}-receipts.json"
+        write_once(receipts, {"version": "tier-b-judge-receipts-v1", "judge_slot": slot, **judge,
+                              "exchange_sha256": digest(exchange), "entries": [
+            {"packet_sha256": digest(packet), "attempts": [
+                _attempt(packet, judge, ready["judging"]["prompt"]["sha256"], 1, "valid", json.dumps(_output(packet)))
+            ]} for packet in exchange
+        ]})
+        artifacts[slot] = str(receipts)
+    judged, _ = _freeze(config, artifacts, private, "judged", previous, judging)
+    with pytest.raises(TierBError, match="packet content differs"):
+        execute("reconcile", judged, REPO_ROOT)
+    assert not (private / "consensus.json").exists()
+    assert not (private / "sample.json").exists()
+
+
+def test_both_review_exports_reject_substituted_filing_before_publication(synthetic_tier_b):
+    config, selections, private = synthetic_tier_b
+    prepare({**config, **selections}, REPO_ROOT)
+    artifacts = {**selections, **{key: str(private / f"{key.replace('_', '-')}.json")
+                                for key in ("initial_themes", "inventory", "evidence_baseline", "evidence_candidate")}}
+    evidence_path = Path(artifacts["evidence_baseline"])
+    forged = read_json(evidence_path)
+    doc = forged["companies"]["AAA"]["analysis"]["moat"]["documents"][0]
+    non_filing = private / "synthetic-non-filing.txt"
+    secret = "Synthetic text outside the filing evidence."
+    non_filing.write_text(secret, encoding="utf-8")
+    doc.update(local_path=str(non_filing), doc_sha256=sha256_text(secret), char_length=len(secret))
+    evidence_path.write_text(json.dumps(forged), encoding="utf-8")
+
+    initial, previous = _freeze(config, artifacts, private, "inputs_frozen")
+    with pytest.raises(TierBError, match="evidence lineage differs"):
+        execute("review-documents", initial, REPO_ROOT)
+    assert not (private / "review-filings.json").exists()
+
+    parents = read_json(Path(artifacts["initial_themes"]))
+    source_hash = file_hash(Path(artifacts["initial_themes"]))
+    log = {"version": "tier-b-atomicity-v1", "source_sha256": source_hash, "auditor": "reviewer",
+           "session": "synthetic", "entries": [
+               {"parent_id": row["id"], "action": "keep", "children": [], "reason": "Synthetic"}
+               for row in parents]}
+    frozen = freeze_themes(parents, log, source_hash)
+    write_once(private / "atomicity-log.json", log)
+    write_once(private / "atomic-themes.json", frozen)
+    artifacts.update(atomicity_log=str(private / "atomicity-log.json"), atomic_themes=str(private / "atomic-themes.json"))
+    themes, _ = _freeze(config, artifacts, private, "themes_frozen", previous)
+    with pytest.raises(TierBError, match="evidence lineage differs"):
+        execute("review-input", themes, REPO_ROOT)
+    assert not (private / "review-input.json").exists()
+
+
+def test_both_judge_exchanges_mask_free_form_identity_and_preserve_ordinary_words(scoped_packet_setup):
+    _, artifacts, _, _ = scoped_packet_setup
+    packets = {run: read_json(Path(artifacts[f"packet_{run}"])) for run in RUNS}
+    themes = read_json(Path(artifacts["atomic_themes"]))
+    theme = next(row for row in themes if row["ticker"] == "AAA" and row["section"] == "bull")
+    public_run = RUN_IDS["candidate"]["committee"]
+    theme["text"] = f"A new product lifts the price target. Retailer target reported volume in {public_run.lower()}."
+    claim = packets["candidate"]["companies"]["AAA"]["bull_thesis"]["claims"][0]
+    claim["text"] = f"TARGET announced a volume increase in {public_run}. A new product lifts the price target."
+    patterns = redactions({"AAA": ["Target Corporation"], "A": ["Synthetic One"]})
+    units, _ = packet_plan(packets, themes, patterns)
+    for digit in ("1", "2"):
+        exchange, _ = blind_exchange(units, digit * 64)
+        serialized = json.dumps(exchange)
+        assert public_run.lower() not in serialized.lower() and "Retailer target" not in serialized and "TARGET" not in serialized
+        assert "A new product lifts the price target." in serialized
+        assert "[company] announced a volume increase in [run]" in serialized
+
+    theme["text"] = "There was considerable discussion involving target."
+    _, links = packet_plan(packets, themes, patterns)
+    affected = [row for row in links if row["company"] == "AAA" and row["channel"] in {"bull", "bull_thesis"}]
+    assert affected and all(row["abstention"] == "restricted_text" and row["unit"] is None for row in affected)
+    assert any(row["unit"] is not None and row["channel"] == "bear" for row in links)
+
+
+def test_cohort_replacement_after_hash_is_rejected(synthetic_tier_b, monkeypatch):
+    _, artifacts, _, manifest, _ = _prepare(synthetic_tier_b)
+    target = Path(artifacts["cohort"])
+    replacement = target.with_suffix(".replacement")
+    replacement.write_text("\n".join(sorted((*COHORT[:-1], "ZZZ"))) + "\n", encoding="utf-8")
+    original = tier_b_manifest.verified_ref
+
+    def swap(ref):
+        path = original(ref)
+        if path == target:
+            replacement.replace(target)
+        return path
+
+    monkeypatch.setattr(tier_b_manifest, "verified_ref", swap)
+    with pytest.raises(TierBError, match="hash mismatch"):
+        validate_manifest(manifest, REPO_ROOT)
+
+
+def test_sqlite_uses_pinned_bytes_after_hash(synthetic_tier_b, monkeypatch):
+    config, _, private = synthetic_tier_b
+    original = Path(config["baseline_db"])
+    binding = {**bind(original), "profile": "baseline-v1"}
+    replacement = private.parent / "different.db"
+    replacement.write_bytes(original.read_bytes())
+    with sqlite3.connect(replacement) as conn:
+        conn.execute("UPDATE companies SET name = 'Replacement' WHERE ticker = 'AAA'")
+    replacement.chmod(0o444)
+
+    def swap_after_hash(path):
+        verified = file_hash(path)
+        replacement.replace(original)
+        return verified
+
+    monkeypatch.setattr(workflow, "file_hash", swap_after_hash)
+    with workflow._open_run(binding) as db:
+        assert db.conn.execute("SELECT name FROM companies WHERE ticker = 'AAA'").fetchone()[0] == "Synthetic AAA"
+    assert file_hash(original) != binding["sha256"]
+
+
+def test_copied_committee_abstains_when_only_origins_claim_binding_is_broken(synthetic_tier_b):
+    config, _, _ = synthetic_tier_b
+    path = Path(config["baseline_db"])
+    path.chmod(0o644)
+    with sqlite3.connect(path) as conn:
+        original = conn.execute("SELECT ai_claims_run_ids FROM committee_verdicts WHERE run_id='prior-committee'")
+        claims = json.loads(original.fetchone()[0])
+        claims["moat"] = "nonexistent-origin-claim-run"
+        conn.execute("UPDATE committee_verdicts SET ai_claims_run_ids=? WHERE run_id='prior-committee'",
+                     (json.dumps(claims),))
+    path.chmod(0o444)
+    with ImmutableDatabase(path, "baseline-v1") as db:
+        evidence = index_run(db, "baseline", COHORT)
+        packets = build_packets(db.conn, evidence, redactions(NAMES), repo=REPO_ROOT)["companies"]["AAA"]
+    assert all(packets[channel]["abstention"] == "unbound_committee_origin"
+               for channel in ("bear", "management_quality", "bull_thesis"))
+    assert all(packets[channel]["claims"] for channel in ("moat", "management", "risk", "bull"))
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ("accession_number='filing-amendment'", "accession"),
+    ("""document_map='{"0":2,"1":1}'""", "document order"),
+])
+def test_filing_request_checks_accession_and_order_even_if_the_digest_matches(synthetic_tier_b, change, message):
+    config, _, _ = synthetic_tier_b
+    path = Path(config["baseline_db"])
+    path.chmod(0o644)
+    with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+        root = conn.execute("SELECT * FROM ai_analysis WHERE run_id='root' AND analysis_type='moat'").fetchone()
+        fallback = index_documents(conn, root)
+        assert [row["accession_number"] for row in fallback["documents"]] == ["filing-old"] * 2
+        assert [row["section_id"] for row in fallback["documents"]] == ["item_1", "item_1a"]
+        conn.execute(f"UPDATE analysis_attempts SET {change} WHERE run_id='root'")
+        with pytest.raises(TierBError, match=message):
+            index_documents(conn, root)
+
+
+@pytest.mark.parametrize("corruption", ("start_char = 1, end_char = 2", "quote_sha256 = :bad"))
+def test_invalid_asserted_anchor_only_abstains_affected_packet(synthetic_tier_b, corruption):
+    config, _, _ = synthetic_tier_b
+    path = Path(config["baseline_db"])
+    path.chmod(0o644)
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"UPDATE citations SET {corruption} WHERE claim_id IN "
+                     "(SELECT claim_id FROM analysis_claims WHERE analysis_type='risk')", {"bad": "0" * 64})
+    path.chmod(0o444)
+    with ImmutableDatabase(path, "baseline-v1") as db:
+        evidence = index_run(db, "baseline", COHORT)
+        packets = build_packets(db.conn, evidence, redactions(NAMES), repo=REPO_ROOT)["companies"]["AAA"]
+    assert packets["risk"]["abstention"] == "invalid_claim_provenance"
+    assert packets["moat"]["claims"]
+
+
+def test_receipts_require_exchange_order_and_session_wide_request_ids():
+    configuration = {**_judge_config(), "prompt": {"sha256": PROMPT_HASH}}
+    slot = "judge_1"
+    judge = configuration["sessions"][slot]
+    packets, crosswalk = blind_exchange(_blinded_fixture(), configuration["shuffle_seeds"][slot])
+    entries = []
+    for index, packet in enumerate(packets):
+        attempts = []
+        if index == 0:
+            attempts.append(_attempt(packet, judge, PROMPT_HASH, 1, "transport_failure", None))
+        attempts.append(_attempt(packet, judge, PROMPT_HASH, len(attempts) + 1, "valid", json.dumps(_output(packet))))
+        entries.append({"packet_sha256": digest(packet), "attempts": attempts})
+    receipt = {"version": "tier-b-judge-receipts-v1", "judge_slot": slot, **judge,
+               "exchange_sha256": digest(packets), "entries": entries}
+    assert len(import_judge(receipt, packets, crosswalk, configuration, slot)) == len(packets)
+    with pytest.raises(TierBError, match="exchange order"):
+        import_judge({**receipt, "entries": list(reversed(entries))}, packets, crosswalk, configuration, slot)
+    duplicate = deepcopy(receipt)
+    duplicate["entries"][1]["attempts"][0]["request_id"] = entries[0]["attempts"][0]["request_id"]
+    with pytest.raises(TierBError, match="duplicate Tier B judge request ID"):
+        import_judge(duplicate, packets, crosswalk, configuration, slot)
+
+
+def test_one_judge_failure_puts_all_recorded_unresolved_decisions_in_audit():
+    link, _, scope = _scoring_example()
+    survivor = {"decisions": [{"theme_id": theme, "decision": "No match", "claim_id": None,
+                              "reason": "no_candidate_claim"} for theme in link["theme_ids"]], "unmatched_claim_ids": []}
+    consensus = reconcile({"one": {"decision": survivor}}, {"one": {"decision": None}})
+    sample = audit_sample([link, {**link, "run": "candidate"}], consensus, scope, ["not-AAA"], "1" * 64)
+    assert len(sample["decisions"]) == 3
+    assert {row["theme_id"] for row in sample["decisions"]} == set(link["theme_ids"])
+    assert all(row["category"] == "unresolved" for row in sample["decisions"])
+    automatic = company_rows([link], consensus, scope)[0]
+    assert automatic["abstention"] == "abstain_judge_failure"
+    assert automatic["full_benchmark"]["scored_themes"] == 0
+
+
+def test_expansion_rejects_changes_to_bound_initial_judgments(sampled_packet_setup):
+    config, artifacts, private, sampled, previous, sample, consensus, scope = sampled_packet_setup
+    judging = _judge_config()
+    initial = _initial_review(private, sample, consensus, scope, systematic_defect=True)
+    path = private / "human-decisions.json"
+    write_once(path, initial)
+    artifacts["human_decisions"] = str(path)
+    frozen, previous = _freeze(config, artifacts, private, "human_frozen", previous, judging)
+    expansion_cohort = list(COHORT[8:16])
+    cohort_path = private / "expansion-cohort.txt"
+    cohort_path.write_text("\n".join(expansion_cohort) + "\n", encoding="utf-8")
+    with pytest.raises(TierBError, match="requires frozen initial"):
+        execute("human-input", sampled, REPO_ROOT, str(cohort_path))
+    execute("human-input", frozen, REPO_ROOT, str(cohort_path))
+    plan = read_json(private / "human-expansion-input.json")
+    decisions = [{"id": case["id"], "decision": "source_unclear", "reason": "Synthetic", "claim_id": None}
+                 for case in plan["cases"]]
+    expansion = private / "human-expansion.json"
+    write_once(expansion, {"version": "tier-b-human-expansion-v1", "initial_sha256": file_hash(path),
+                           "expansion_cohort": expansion_cohort, "decisions": decisions})
+    artifacts["human_expansion"] = str(expansion)
+    final, _ = _freeze(config, artifacts, private, "validated", previous, judging)
+    machine = (private / "consensus.json").read_bytes()
+    original = path.read_bytes()
+    initial["decisions"][0]["decision"] = "synthetic changed decision"
+    path.write_text(json.dumps(initial), encoding="utf-8")
+    with pytest.raises(TierBError, match="artifact hash mismatch"):
+        execute("report", final, REPO_ROOT)
+    assert not (private / "company-summary.json").exists()
+    assert (private / "consensus.json").read_bytes() == machine
+    path.write_bytes(original)
+    execute("report", final, REPO_ROOT)
+    assert read_json(private / "summary.json")["human_validation"]["expanded"]
+    assert (private / "consensus.json").read_bytes() == machine
+
+
+def test_atomicity_rejects_children_with_equal_normalized_text():
+    parent = {"id": digest("synthetic-parent"), "text": "Synthetic compound theme."}
+    log = {"version": "tier-b-atomicity-v1", "source_sha256": PROMPT_HASH, "auditor": "synthetic", "session": "fixture",
+           "entries": [{"parent_id": parent["id"], "action": "split",
+                        "children": ["First proposition.", " First proposition. "], "reason": "Synthetic"}]}
+    with pytest.raises(TierBError, match="duplicate Tier B theme split text"):
+        freeze_themes([parent], log, PROMPT_HASH)
+
+
+def test_manifest_rejects_hard_linked_artifact_paths(synthetic_tier_b):
+    _, artifacts, private, manifest, _ = _prepare(synthetic_tier_b)
+    alias = private / "inventory-alias.json"
+    alias.hardlink_to(artifacts["initial_themes"])
+    manifest["artifacts"]["inventory"] = bind(alias)
+    with pytest.raises(TierBError, match="artifact files must be distinct"):
+        validate_manifest(manifest, REPO_ROOT)
+
+
+@pytest.mark.parametrize("output", ("private_directory", "public_report"))
+def test_manifest_protects_accepted_output_root_separate_from_its_manifest(synthetic_tier_b, output):
+    config, _, _, manifest, _ = _prepare(synthetic_tier_b)
+    alternative = Path(config["mechanical_output_roots"][0])
+    manifest["outputs"][output] = str(alternative / "unexpected-tier-b-output")
+    with pytest.raises(TierBError, match="protected storage"):
+        validate_manifest(manifest, REPO_ROOT)
+
+
+def _supported_public_rows(entrant_count):
+    rows = []
+    for channel in CHANNELS:
+        for run in RUNS:
+            for index in range(24):
+                scored = (index < 9 or (run == "baseline" and 9 <= index < 14)
+                          or (run == "candidate" and 14 <= index < 14 + entrant_count))
+                diagnostic = 1 if scored and index % 2 == 0 else 0
+                row = {"company": f"fixture-{index}", "run": run, "channel": channel,
+                       "abstention": None if scored else "synthetic_abstention",
+                       "frozen_themes": 15,
+                       "scope_counts": {"available_from_10k": 9, "Not available from the 10-K": 3, "source_unclear": 3},
+                       "judge_agreement": 13 if scored else 0, "judge_unresolved": 2 if scored else 0,
+                       "unmatched_moat_claims": diagnostic, "insufficient_evidence": diagnostic,
+                       "possible_contradictions": 2 * diagnostic, "same_edge_contradictions": diagnostic,
+                       "committee_reused": False}
+                if channel != "moat_contradictions":
+                    for view, eligible in (("full_benchmark", 15), ("addressable_10k", 9)):
+                        matched = (3 if run == "baseline" else 4) if scored else 0
+                        row[view] = {"eligible_themes": eligible, "scored_themes": eligible if scored else 0,
+                                     "matches": matched, "no_matches": eligible - matched - 2 if scored else 0,
+                                     "unresolved": 2 if scored else 0,
+                                     "lower": matched / eligible if scored else None,
+                                     "upper": (matched + 2) / eligible if scored else None}
+                rows.append(row)
+    return rows
+
+
+def test_public_report_includes_interpretation_counts_when_fully_supported():
+    rows = _supported_public_rows(5)
+    out = public_report(aggregate(rows, EXCLUSIONS), rows)["sections"]["moat"]
+    assert out["baseline"]["full_benchmark"] == {
+        "eligible_themes": 24 * 15, "scored_themes": 14 * 15, "matches": 14 * 3,
+        "no_matches": 14 * 10, "unresolved": 14 * 2, "scored_companies": 14,
+        "macro_lower": 0.2, "macro_upper": pytest.approx(1 / 3),
+    }
+    assert out["baseline"]["counts"]["judge_agreement"] == 14 * 13
+    assert out["baseline"]["counts"]["judge_unresolved"] == 14 * 2
+    assert out["candidate"]["scope_shares"]["Not available from the 10-K"] == 0.2
+    assert out["paired_margins"] == {"entrants": 5, "exits": 5, "both_scored": 9, "neither_scored": 5}
+    assert out["paired"]["candidate"]["addressable_10k"]["scored_themes"] == 81
+    assert out["paired_delta"]["addressable_10k"]["macro_lower"] == pytest.approx(1 / 9)
+
+
+def test_public_report_protects_linked_counts_when_a_paired_margin_is_small():
+    rows = _supported_public_rows(4)
+    report = public_report(aggregate(rows, EXCLUSIONS), rows)["sections"]
+    moat = report["moat"]
+    assert moat["paired_margins"]["entrants"] == "suppressed_lt_5"
+    assert moat["paired_margins"]["both_scored"] == "withheld_secondary_suppression"
+    assert moat["baseline"]["counts"]["judge_agreement"] == "withheld_secondary_suppression"
+    assert moat["baseline"]["full_benchmark"]["eligible_themes"] == "withheld_secondary_suppression"
+    assert moat["paired"]["candidate"]["addressable_10k"]["macro_lower"] == "withheld_secondary_suppression"
+    assert report["bear"]["candidate"]["scope_shares"]["Not available from the 10-K"] == "withheld_secondary_suppression"
+
+
+def test_copied_committee_uses_verified_origin_filing_provenance(synthetic_tier_b):
+    config, _, _ = synthetic_tier_b
+    path = Path(config["baseline_db"])
+    path.chmod(0o644)
+    later = "2026-01-01T00:01:50Z"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO filings (accession_number,ticker,form_type,filing_date,period_of_report,document_url,retrieved_at) "
+            "SELECT 'filing-later',ticker,form_type,filing_date,period_of_report,document_url,retrieved_at "
+            "FROM filings WHERE accession_number='filing-old'"
+        )
+        conn.execute(
+            "INSERT INTO filing_documents (filing_document_id,accession_number,section_id,norm_version,doc_sha256,"
+            "char_length,extraction_method,section_confidence,local_path,created_at) "
+            "SELECT filing_document_id+3,'filing-later',section_id,norm_version,doc_sha256,char_length,extraction_method,"
+            "section_confidence,local_path,? FROM filing_documents WHERE filing_document_id IN (1,2)", (later,)
+        )
+        conn.execute(
+            "INSERT INTO ai_analysis (run_id,ticker,analysis_type,content,citations,model,prompt_version,cache_key,"
+            "claim_coverage,created_at) SELECT 'later',ticker,analysis_type,content,citations,model,prompt_version,"
+            "cache_key,claim_coverage,? FROM ai_analysis WHERE run_id='root'", (later,)
+        )
+        conn.execute(
+            "INSERT INTO analysis_claims (run_id,ticker,analysis_type,claim_order,claim_text,assertion_status) "
+            "SELECT 'later',ticker,analysis_type,claim_order,claim_text,assertion_status FROM analysis_claims WHERE run_id='root'"
+        )
+        conn.execute(
+            "INSERT INTO analysis_attempts (run_id,ticker,accession_number,model_id,prompt_sha256,protocol_version,"
+            "document_map,outcome,created_at) SELECT 'later',ticker,'filing-later',model_id,prompt_sha256,protocol_version,"
+            """'{"0":4,"1":5}',outcome,? FROM analysis_attempts WHERE run_id='root'""", (later,)
+        )
+        conn.execute("UPDATE committee_verdicts SET ai_claims_run_ids=replace(ai_claims_run_ids, 'root', 'later') "
+                     "WHERE reused_from_run_id IS NOT NULL")
+    path.chmod(0o444)
+    with ImmutableDatabase(path, "baseline-v1") as db:
+        evidence = index_run(db, "baseline", COHORT)
+    row = evidence["companies"]["AAA"]
+    assert row["committee"]["origin"]["claims_run_ids"]["moat"] == "root"
+    assert row["analysis"]["moat"]["claims_run_id"] == "later"
+    assert row["bundles"]["moat"] != row["bundles"]["bear"]
+    filing_sets = evidence_for_review({"baseline": evidence}, [
+        {"ticker": "AAA", "section": "moat"}, {"ticker": "AAA", "section": "bear"},
+    ])
+    assert {doc["accession_number"] for doc in filing_sets[row["bundles"]["bear"]]} == {"filing-old"}
+    assert {doc["accession_number"] for doc in filing_sets[row["bundles"]["moat"]]} == {"filing-later"}

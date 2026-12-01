@@ -39,12 +39,15 @@ companies respectively. Keep every configuration and phase artifact private.
 The prepare configuration contains `mode` (`authoritative` or
 `development`), `mechanical`, `baseline_db`, `candidate_db`,
 `benchmark_directory`, `cohort`, `human_cohort`, `exclusions`,
-`profile_approval`, and `outputs`. The outputs object contains
+`profile_approval`, `mechanical_output_roots`, and `outputs`. List all
+accepted mechanical output directories in `mechanical_output_roots` as
+sorted, unique, existing absolute paths. The accepted manifest's directory
+is protected automatically. The outputs object contains
 `private_directory` and `public_report`. Put the public report outside the
 private output directory and separate from all inputs.
 
 The manifest configuration keeps `mode`, `mechanical`, both database paths,
-`benchmark_directory`, and `outputs` from the prepare configuration. Replace
+`benchmark_directory`, `mechanical_output_roots`, and `outputs` from the prepare configuration. Replace
 the four cohort and approval keys with an `artifacts` object containing those
 same four file paths plus the artifact paths in the table below. Also set
 `status`, `previous`, and `judging`. The first manifest sets `previous` to
@@ -60,7 +63,8 @@ rejects changes to previous bindings.
 | `ready` | `packet_baseline`, `packet_candidate` |
 | `judged` | `judge_1`, `judge_2` |
 | `sampled` | `consensus`, `sample` |
-| `validated` | `human_decisions` |
+| `human_frozen` | `human_decisions` |
+| `validated` | `human_expansion` |
 
 Set `judging` to null through `scope_frozen`. Starting at `ready`, give it
 `sessions`, `shuffle_seeds` and `human_sampling_seed`. The first two are
@@ -78,6 +82,8 @@ inventory, the initial themes, and metadata-only evidence indexes. The
 `atomicity-input.json` projection joins themes, source-record digests, and the
 opaque filing-bundle IDs. The optional filing export verifies the exact
 normalized document bytes and places the prose in a separate private file.
+Both reviewer exports rebuild the prose-free evidence indexes from the
+verified snapshots before producing any projection.
 
 ```sh
 python scripts/run_tier_b_v1.py prepare --input "$TIER_B/prepare.json"
@@ -120,6 +126,8 @@ Keep the exchange lists with the operator. Give each judge the checksummed
 prompt and one packet at a time from its own list, in the exported order.
 Before exporting a list, the harness rebuilds both private packets from the
 immutable snapshots and checks that they match the bound packet files.
+Reconciliation repeats that check and verifies the saved exchange lists
+before importing receipts.
 Theme and claim IDs in the exchange are keyed per packet and judge. Return
 the IDs from the assigned exchange. The harness validates those aliases
 and resolves them to private stable IDs before reconciliation.
@@ -127,13 +135,16 @@ Judges must be fresh sessions whose participants have seen neither the
 accepted mechanical results nor earlier Tier B work. The harness imports
 receipts from those sessions. A receipt contains `version`
 (`tier-b-judge-receipts-v1`), `judge_slot`, `session`, `model`, `runtime`,
-and `entries`. Each entry contains `packet_sha256` and `attempts`.
-The packet digest is SHA-256 of the UTF-8 JSON with sorted object keys,
-compact separators and unescaped Unicode. Each attempt contains `attempt`,
+`exchange_sha256`, and `entries` in exchange order. Each entry contains
+`packet_sha256` and `attempts`. Hash the complete ordered list for the
+exchange digest and the individual packet for the packet digest. Both use
+SHA-256 of the UTF-8 JSON with sorted object keys, compact separators
+and unescaped Unicode. Each attempt contains `attempt`,
 `timestamp`, `model`, `runtime`, `prompt_sha256`, `packet_sha256`,
 `outcome`, `response`, and `request_id`. The outcome is `valid`,
 `schema_invalid`, or `transport_failure`. Use the raw response string when
-one was received and null for transport failure. Two unsuccessful attempts
+one was received and null for transport failure. Use a unique request ID
+for every attempt in the judge session. Two unsuccessful attempts
 produce a recorded abstention. Keep receipt files and attempt data private.
 
 ```sh
@@ -145,16 +156,30 @@ python scripts/run_tier_b_v1.py human-input --input "$TIER_B/sampled-manifest.js
 
 The independent human receives `human-input.json` and the verified filing
 material. Keep the consensus and sample membership reasons with the operator.
-Retain primary human decisions and append any expansion judgments. When the
-frozen rule requires expansion, use `human-input --extra` with a private
-canonical eight-company expansion file. The human record contains `version`
+The initial human record contains `version`
 (`tier-b-human-review-v1`), `reviewer`, `session`, `sample_sha256`,
-`systematic_defect` (boolean), `expansion_cohort` (sorted list, empty when
-absent), and `decisions`. Each decision contains the exported `id`,
+`systematic_defect` (boolean), and `decisions`. Each decision contains the exported `id`,
 `decision`, `reason`, and `claim_id`. For a human Match, use the claim alias
-shown in the audit packet. Use null for all other decisions. The harness checks the expansion
-trigger against the initial audited consensus decisions. The machine record
-is retained alongside human corrections.
+shown in the audit packet. Use null for all other decisions. Freeze this
+record in the `human_frozen` manifest.
+
+```sh
+python scripts/build_tier_b_manifest_v1.py --config "$TIER_B/human-config.json" --out "$TIER_B/human-manifest.json"
+```
+
+When the frozen initial judgments require expansion, provide a private
+canonical eight-company expansion file. The harness checks the trigger
+against the initial record before exporting the additional cases.
+
+```sh
+python scripts/run_tier_b_v1.py human-input --input "$TIER_B/human-manifest.json" --extra "$TIER_B/expansion-cohort.txt"
+```
+
+Bind a separate expansion record with `version` (`tier-b-human-expansion-v1`),
+`initial_sha256` (the initial human record's file hash), `expansion_cohort`
+(the sorted list), and `decisions` (the additional cases only). Supply empty
+lists for the latter two fields when expansion is unnecessary. The machine
+record and the original human judgments are preserved alongside additions.
 
 ```sh
 python scripts/build_tier_b_manifest_v1.py --config "$TIER_B/validated-config.json" --out "$TIER_B/validated-manifest.json"
@@ -178,8 +203,12 @@ same bytes is safe. A changed freeze requires a separate private execution.
   completion time when available. The committee's persisted claim runs must
   agree with the selected AI lineage for its persona packets to be eligible.
 - The AI reuse chain points to the request frame. Filing provenance includes
-  all bound documents, including sections with no citation. Snapshot
-  staleness flags are retained privately as provenance.
+  all bound documents, including sections with no citation. The accession
+  and section order must match the recorded request. Asserted citations
+  are checked against verified normalized text, including quote text and
+  offsets. Reused committee prose binds the originating verdict's verified
+  claim runs and filing bundle. Snapshot staleness flags are retained as
+  private provenance.
 - The single moat assignment covers both narrative and assigned-source themes.
   The source submetric and narrative recall have separate denominators.
   Explicitly ruled-out sources are used in a diagnostic packet. A
@@ -191,12 +220,16 @@ same bytes is safe. A changed freeze requires a separate private execution.
   reference tags. A statement ID binds the original statement hash, order,
   company, run and channel.
 - One- and two-character ticker symbols are redacted in explicit ticker
-  contexts. Single-word company name variants use case-sensitive matching.
-  Restricted text, invalid claim provenance, and inconsistent cached
-  statement text cause the affected packet to abstain.
+  contexts. Case variants of company aliases are masked using context.
+  Known run IDs are masked in themes and claims. Ambiguous identity and
+  restricted text cause the affected packet to abstain, as do invalid claim
+  provenance and inconsistent cached statement text.
 - Audit sampling ranks unique eligible decisions using the frozen seed and
-  rounds 10% up to a whole decision. The private sample is persisted before
-  any aggregate is computed. Reports require a hash-bound human record.
+  rounds 10% up to a whole decision. Recorded unresolved decisions are all
+  included, even when the packet abstains from automated recall. The private
+  sample is persisted before any aggregate is computed.
 - Public numeric figures use a connected family across runs and linked
-  sections. A protected cell suppresses its related cells, including cells
-  with larger support. Unmatched claims have no precision denominator.
+  sections. The allowlist includes recall denominators, judge agreement and
+  unresolved counts, source shares, and paired comparisons. A protected cell
+  suppresses its linked counts and rates. Unmatched claims have no precision
+  denominator.

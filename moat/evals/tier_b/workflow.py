@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from moat.evals.database import ImmutableDatabase
@@ -17,11 +20,14 @@ from .contracts import RUNS, TierBError, digest, fields, path_value, read_bytes,
 from .evidence import evidence_for_review, index_run, read_review_filings
 from .judging import blind_exchange, import_judge, reconcile
 from .manifest import (
-    ACCEPTED_MECHANICAL_SHA256, RESULT_FILES, _database, bind, bound_json, frozen_specs, output_paths,
-    private_path, support_ref, validate_manifest,
+    ACCEPTED_MECHANICAL_SHA256, READY_PHASES, RESULT_FILES, bind, bound_json, file_hash, frozen_specs,
+    mechanical_roots, output_paths, private_path, snapshot_path, support_ref, validate_manifest,
 )
 from .packets import build_packets, packet_plan, redactions, validate_packets
-from .report import aggregate, audit_sample, company_rows, public_report, verify_human
+from .report import (
+    aggregate, audit_sample, company_rows, expansion_selection, public_report, verify_expansion_cohort,
+    verify_human_expansion, verify_initial_human,
+)
 from .reviews import review_keys, source_consensus
 
 
@@ -50,8 +56,24 @@ def write_once(path: Path, value):
             temp.unlink(missing_ok=True)
 
 
+@contextmanager
 def _open_run(database):
-    return ImmutableDatabase(_database(database), database["profile"])
+    source = snapshot_path(database)
+    with tempfile.TemporaryDirectory(prefix="tier-b-snapshot-") as directory:
+        pinned = Path(directory) / "snapshot.sqlite"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            with os.fdopen(os.open(source, flags), "rb") as stream:
+                mode = os.fstat(stream.fileno()).st_mode
+                require(stat.S_ISREG(mode) and not mode & 0o222, "Tier B snapshot is not sealed")
+                with pinned.open("xb") as output:
+                    shutil.copyfileobj(stream, output)
+            pinned.chmod(0o400)
+        except OSError:
+            raise TierBError("Tier B snapshot could not be pinned") from None
+        require(file_hash(pinned) == database["sha256"], "Tier B pinned snapshot hash mismatch")
+        with ImmutableDatabase(pinned, database["profile"]) as db:
+            yield db
 
 
 def _make_evidence(run_sets, cohort):
@@ -66,10 +88,11 @@ def _make_evidence(run_sets, cohort):
 def prepare(config, repo):
     """Generate the theme-only preparation files after owner approval."""
     fields(config, "mode mechanical baseline_db candidate_db benchmark_directory cohort human_cohort exclusions "
-                   "profile_approval outputs")
+                   "profile_approval outputs mechanical_output_roots")
     require(config["mode"] in ("development", "authoritative"), "unknown Tier B preparation mode")
     frozen_specs(repo)
     mechanical = path_value(config["mechanical"])
+    accepted_roots = mechanical_roots(config, mechanical)
     mechanical_ref = bind(mechanical)
     mechanical_data = bound_json(mechanical_ref)
     validate_mechanical(mechanical_data)
@@ -84,14 +107,14 @@ def prepare(config, repo):
     outputs = fields(config["outputs"], "private_directory public_report")
     private, public = (path_value(outputs[key]) for key in ("private_directory", "public_report"))
     directory = path_value(config["benchmark_directory"])
-    private_path(directory, repo, mechanical.parent)
+    private_path(directory, repo, accepted_roots)
     inputs = {name: path_value(config[name]) for name in ("cohort", "human_cohort", "exclusions", "profile_approval")}
     for path in inputs.values():
-        private_path(path, repo, mechanical.parent)
+        private_path(path, repo, accepted_roots)
         require(not path_is_within(path, directory), "Tier B cohort input overlaps source records")
     require(not path_is_within(private, directory) and not path_is_within(directory, private)
             and not path_is_within(public, directory), "Tier B output overlaps source records")
-    output_paths(private, public, repo, mechanical, [directory, mechanical, *inputs.values(),
+    output_paths(private, public, repo, accepted_roots, [directory, mechanical, *inputs.values(),
                                                    *(Path(run_sets[run]["database"]["path"]) for run in RUNS)])
     profile = support_ref(repo, "profile")
     require(bound_json(profile) == PROFILE and read_json(inputs["profile_approval"]) ==
@@ -161,7 +184,7 @@ def verify_review_freeze(data, repo):
     expected = freeze_themes(parents, bound_json(artifacts["atomicity_log"]), artifacts["initial_themes"]["sha256"])
     require(themes == expected, "Tier B frozen themes differ from the atomicity log")
     if data["status"] == "scope_frozen":
-        indexes = {run: bound_json(artifacts[f"evidence_{run}"]) for run in RUNS}
+        indexes = _verified_evidence(data, cohort)
         require(_scope(data, themes, indexes) == bound_json(artifacts["scope_consensus"]),
                 "Tier B source consensus differs")
 
@@ -177,15 +200,20 @@ def _names(data, cohort):
     return names
 
 
-def _snapshot_packets(data, cohort, indexes):
+def _verified_evidence(data, cohort):
     verified = _make_evidence(data["run_sets"], cohort)
-    require(digest(verified) == digest(indexes),
+    bound = {run: bound_json(data["artifacts"][f"evidence_{run}"]) for run in RUNS}
+    require(digest(verified) == digest(bound),
             "Tier B evidence lineage differs from immutable snapshot")
+    return verified
+
+
+def _snapshot_packets(data, cohort, indexes, repo):
     patterns = redactions(_names(data, cohort))
     packets = {}
     for run in RUNS:
         with _open_run(data["run_sets"][run]["database"]) as db:
-            packets[run] = build_packets(db.conn, verified[run], patterns)
+            packets[run] = build_packets(db.conn, indexes[run], patterns, repo=repo)
     return packets
 
 
@@ -220,9 +248,12 @@ def execute(action, data, repo, extra=None):
     expected = {"freeze-themes": ("inputs_frozen",), "review-input": ("themes_frozen",),
                 "review-documents": ("inputs_frozen", "themes_frozen"), "scope-consensus": ("themes_frozen",),
                 "packets": ("scope_frozen",), "judge-exchange": ("ready",), "reconcile": ("judged",),
-                "human-input": ("sampled",), "report": ("validated",)}
+                "human-input": ("sampled", "human_frozen"), "report": ("validated",)}
     require(action in expected and status in expected[action], "Tier B action is out of phase")
+    if action == "human-input":
+        require((extra is None) == (status == "sampled"), "Tier B audit expansion requires frozen initial decisions")
     paths = {Path(ref["path"]) for ref in artifacts.values()}
+    accepted_roots = mechanical_roots(data, Path(data["mechanical"]["path"]))
     public = Path(data["outputs"]["public_report"])
 
     def output(name, value):
@@ -231,17 +262,18 @@ def execute(action, data, repo, extra=None):
                 "Tier B stage output overlaps an existing binding")
         write_once(target, value)
 
-    indexes = {run: bound_json(artifacts[f"evidence_{run}"]) for run in RUNS}
+    indexes = _verified_evidence(data, cohort)
     if action == "packets":
-        for run, packet in _snapshot_packets(data, cohort, indexes).items():
+        for run, packet in _snapshot_packets(data, cohort, indexes, repo).items():
             output(f"packet-{run}.json", packet)
         return
 
     packets = {}
     if action == "judge-exchange":
         require(extra in ("judge_1", "judge_2"), "Tier B judge slot is required")
+    if status in READY_PHASES:
         packets = {run: bound_json(artifacts[f"packet_{run}"]) for run in RUNS}
-        require(digest(packets) == digest(_snapshot_packets(data, cohort, indexes)),
+        require(digest(packets) == digest(_snapshot_packets(data, cohort, indexes, repo)),
                 "Tier B packet content differs from immutable snapshot")
 
     parents, source_inventory, benchmark_names = _frozen_theme_inputs(data, cohort, excluded)
@@ -254,7 +286,7 @@ def execute(action, data, repo, extra=None):
     if action == "freeze-themes":
         require(extra is not None, "Tier B atomicity log is required")
         log_path = path_value(extra)
-        private_path(log_path, repo, Path(data["mechanical"]["path"]).parent)
+        private_path(log_path, repo, accepted_roots)
         audited = freeze_themes(parents, read_json(log_path), artifacts["initial_themes"]["sha256"])
         output("atomic-themes.json", audited)
         return
@@ -272,7 +304,7 @@ def execute(action, data, repo, extra=None):
         augmented = {**data, "artifacts": dict(artifacts)}
         for slot, value in supplied.items():
             path = path_value(value)
-            private_path(path, repo, Path(data["mechanical"]["path"]).parent)
+            private_path(path, repo, accepted_roots)
             augmented["artifacts"][slot] = bind(path)
         output("scope-consensus.json", _scope(augmented, themes, indexes))
         return
@@ -281,8 +313,6 @@ def execute(action, data, repo, extra=None):
     scope = {(row["theme_id"], row["bundle_id"]): row["decision"] for row in scope_consensus["decisions"]}
     names = _names(data, cohort)
     patterns = redactions({company: names[company] + benchmark_names[company] for company in cohort})
-    if not packets:
-        packets = {run: bound_json(artifacts[f"packet_{run}"]) for run in RUNS}
     for run, packet in packets.items():
         validate_packets(packet, indexes[run], cohort)
     units, links = packet_plan(packets, themes, patterns)
@@ -295,6 +325,8 @@ def execute(action, data, repo, extra=None):
     decisions = {}
     for judge in ("judge_1", "judge_2"):
         blinded, keys = blind_exchange(units, configuration["shuffle_seeds"][judge])
+        exchange = private / f"{judge.replace('_', '-')}-exchange.json"
+        require(digest(read_json(exchange)) == digest(blinded), "Tier B exported exchange differs from verified packets")
         decisions[judge] = import_judge(bound_json(artifacts[judge]), blinded, keys, configuration, judge)
     consensus = reconcile(decisions["judge_1"], decisions["judge_2"])
     record = {"version": "tier-b-consensus-v1", "units": consensus, "judges": decisions}
@@ -308,29 +340,37 @@ def execute(action, data, repo, extra=None):
     require(record == bound_json(artifacts["consensus"]) and sample == bound_json(artifacts["sample"]),
             "Tier B aggregate release requires the frozen consensus and audit sample")
     human_exchange, human_crosswalk = blind_exchange(units, seed)
-    if action == "human-input":
-        if extra is None:
-            selection = sample["decisions"]
-            name = "human-input.json"
-        else:
-            path = path_value(extra)
-            private_path(path, repo, Path(data["mechanical"]["path"]).parent)
-            additional = cohort_file(read_bytes(path), 8)
-            require(set(additional) <= set(cohort) - set(human), "invalid Tier B audit expansion cohort")
-            expanded_sample = audit_sample(links, consensus, scope, additional, seed)
-            selection = [item for item in expanded_sample["decisions"] if item["category"] == "full_company"]
-            name = "human-expansion-input.json"
-        output(name, _human_cases(selection, human_exchange, human_crosswalk, themes, indexes))
+    if status == "sampled":
+        output("human-input.json", _human_cases(sample["decisions"], human_exchange, human_crosswalk, themes, indexes))
         return
 
-    adjudications = bound_json(artifacts["human_decisions"])
-    expansion = adjudications.get("expansion_cohort") if isinstance(adjudications, dict) else None
-    require(isinstance(expansion, list) and all(isinstance(company, str) for company in expansion),
-            "invalid Tier B human expansion cohort")
-    expanded = audit_sample(links, consensus, scope, (*human, *expansion), seed)
-    audit = verify_human(adjudications, sample, expanded, consensus, scope, artifacts["sample"]["sha256"],
-                         cohort=cohort, human_cohort=human,
-                         claim_aliases={binding.unit_id: binding.claim_ids for binding in human_crosswalk.values()})
+    claim_aliases = {binding.unit_id: binding.claim_ids for binding in human_crosswalk.values()}
+    initial_sha256 = artifacts["human_decisions"]["sha256"]
+    initial, needs_expansion = verify_initial_human(bound_json(artifacts["human_decisions"]), sample, consensus, scope,
+                                                   artifacts["sample"]["sha256"], claim_aliases)
+
+    def expansion_plan(companies, additions):
+        return {"initial_sha256": initial_sha256, "expansion_cohort": companies,
+                "cases": _human_cases(additions, human_exchange, human_crosswalk, themes, indexes)}
+
+    if action == "human-input":
+        path = path_value(extra)
+        private_path(path, repo, accepted_roots)
+        companies = list(cohort_file(read_bytes(path), 8))
+        verify_expansion_cohort(companies, needs_expansion, cohort, human)
+        additions = expansion_selection(links, consensus, scope, companies, seed, initial)
+        output("human-expansion-input.json", expansion_plan(companies, additions))
+        return
+
+    expansion = bound_json(artifacts["human_expansion"])
+    fields(expansion, "version initial_sha256 expansion_cohort decisions")
+    companies = expansion["expansion_cohort"]
+    verify_expansion_cohort(companies, needs_expansion, cohort, human)
+    additions = expansion_selection(links, consensus, scope, companies, seed, initial)
+    if companies:
+        require(digest(read_json(private / "human-expansion-input.json")) == digest(expansion_plan(companies, additions)),
+                "Tier B audit expansion differs from the frozen selection")
+    audit = verify_human_expansion(expansion, initial_sha256, initial, additions, consensus, scope, claim_aliases)
     detail = company_rows(links, consensus, scope)
     output(RESULT_FILES["company_summary"], detail)
     summary = aggregate(detail, excluded)

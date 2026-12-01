@@ -87,16 +87,16 @@ def decode_json(raw: bytes):
         raise TierBError("unreadable Tier B JSON") from None
 
 
-def read_bytes(path: Path) -> bytes:
+def read_bytes(path: Path, expected: str | None = None) -> bytes:
     try:
         require(path.is_file(), "Tier B file is missing")
-        return path.read_bytes()
+        raw = path.read_bytes()
     except OSError:
         raise TierBError("Tier B file is unreadable") from None
+    if expected is not None:
+        require(hashlib.sha256(raw).hexdigest() == expected, "Tier B artifact hash mismatch")
+    return raw
 
 
 def read_json(path: Path, expected: str | None = None):
-    raw = read_bytes(path)
-    if expected is not None:
-        require(hashlib.sha256(raw).hexdigest() == expected, "Tier B artifact hash mismatch")
-    return decode_json(raw)
+    return decode_json(read_bytes(path, expected))

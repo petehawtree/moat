@@ -180,11 +180,12 @@ def freeze_themes(parents: list[dict], log: dict, source_sha256: str) -> list[di
             frozen.append(parent)
         else:
             require(entry["action"] == "split" and len(entry["children"]) >= 2
-                    and all(nonempty(text) for text in entry["children"])
-                    and len(set(entry["children"])) == len(entry["children"]),
+                    and all(nonempty(text) for text in entry["children"]),
                     "invalid Tier B theme split")
-            for position, text in enumerate(entry["children"], 1):
+            children = [text.strip() for text in entry["children"]]
+            require(len(set(children)) == len(children), "duplicate Tier B theme split text")
+            for position, text in enumerate(children, 1):
                 frozen.append({**parent, "id": identifier(["tier-b-atomicity-v1", parent["id"], position]),
-                               "parent_id": parent["id"], "text": text.strip()})
+                               "parent_id": parent["id"], "text": text})
     require(not remaining, "Tier B atomicity audit is incomplete")
     return sorted(frozen, key=lambda theme: theme["id"])

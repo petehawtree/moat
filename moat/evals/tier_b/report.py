@@ -8,7 +8,7 @@ from statistics import mean
 from moat.evals.constants import PUBLIC_DISCLOSURE_MIN_CELL
 from moat.evals.reporting import _secondary_suppressed_count
 
-from .contracts import CHANNELS, DIAGNOSTIC, RUNS, SECONDARY, fields, identifier, is_digest, nonempty, require
+from .contracts import AI_TYPES, CHANNELS, DIAGNOSTIC, RUNS, SECONDARY, fields, identifier, is_digest, nonempty, require
 from .judging import _alias
 from .reviews import SOURCE_REASONS
 
@@ -51,7 +51,7 @@ def audit_sample(links, consensus, scope, audit_cohort, seed):
         company = company_by_unit[unit]
         for row in judgment["decisions"]:
             theme = row["theme_id"]
-            if company in full or (judgment["status"] == "scored" and row["decision"] == "Unresolved"):
+            if company in full or row["decision"] == "Unresolved":
                 category = "full_company" if company in full else "unresolved"
                 required.append(_sample_item("match", company, theme, unit, category))
             elif judgment["status"] == "scored":
@@ -66,41 +66,26 @@ def _sample_item(kind, company, theme, scope, category):
             "theme_id": theme, "scope_id": scope, "category": category}
 
 
-def verify_human(record, sample, expanded_sample, consensus, scope, sample_sha256, *, cohort, human_cohort, claim_aliases):
-    """Validate append-only external adjudications and the required expansion."""
-    fields(record, "version reviewer session sample_sha256 systematic_defect expansion_cohort decisions")
-    require(record["version"] == "tier-b-human-review-v1" and record["sample_sha256"] == sample_sha256
-            and nonempty(record["reviewer"]) and nonempty(record["session"])
-            and type(record["systematic_defect"]) is bool and isinstance(record["decisions"], list)
-            and isinstance(record["expansion_cohort"], list)
-            and all(isinstance(item, str) for item in record["expansion_cohort"]),
-            "invalid Tier B human adjudication provenance")
-    expansion = record["expansion_cohort"]
-    require(not expansion or (len(expansion) == 8 and sorted(set(expansion)) == expansion
-            and set(expansion) <= set(cohort) - set(human_cohort)), "invalid Tier B audit expansion cohort")
-    initial = {item["id"]: item for item in sample["decisions"]}
-    additions = {item["id"]: item for item in expanded_sample["decisions"]
-                 if item["category"] == "full_company" and item["company"] in expansion}
-    required = {**additions, **initial}
+def _check_human_rows(observed_rows, required, consensus, scope, claim_aliases, previous=()):
+    require(isinstance(observed_rows, list), "invalid Tier B human decisions")
+    required_by_id = {item["id"]: item for item in required}
     machines = {(key, entry["theme_id"]): entry for key, result in consensus.items()
                 for entry in result["decisions"]}
+    assignments = {(row["scope_id"], row["claim_id"]) for row in previous if row["claim_id"] is not None}
     checked = {}
-    comparisons = []
-    per_kind = Counter()
-    assignments = set()
-    for observed in record["decisions"]:
+    for observed in observed_rows:
         fields(observed, "id decision reason claim_id")
         key = observed["id"]
-        require(is_digest(key) and key in required and key not in checked and nonempty(observed["reason"]),
+        require(is_digest(key) and key in required_by_id and key not in checked and nonempty(observed["reason"]),
                 "invalid Tier B human audit identity")
-        item = required[key]
-        kind = item["kind"]
+        item = required_by_id[key]
         claim = observed["claim_id"]
-        if kind == "match":
+        decision = observed["decision"]
+        if item["kind"] == "match":
             machine = machines[(item["scope_id"], item["theme_id"])]
             actual = machine["decision"]
             choices = MATCH_OUTCOMES
-            if observed["decision"] == "Match":
+            if decision == "Match":
                 aliases = claim_aliases[item["scope_id"]]
                 require(is_digest(claim) and claim in aliases, "unknown Tier B human claim alias")
                 claim = aliases[claim]
@@ -109,30 +94,57 @@ def verify_human(record, sample, expanded_sample, consensus, scope, sample_sha25
                 assignments.add(edge)
             else:
                 require(claim is None, "unassigned Tier B human decision must have a null claim ID")
-            agrees = actual == observed["decision"] and (actual != "Match" or claim == machine["claim_id"])
-            if key in initial and actual != "Unresolved":
-                comparisons.append(agrees)
+            agrees = actual == decision and (actual != "Match" or claim == machine["claim_id"])
         else:
             actual = scope[(item["theme_id"], item["scope_id"])]
             choices = tuple(code for code in SOURCE_REASONS if code != "mixed")
             require(claim is None, "Tier B human source decision cannot reference a claim")
-            agrees = actual == observed["decision"]
-            if key in initial and actual != "source_unclear":
-                comparisons.append(agrees)
-        require(observed["decision"] in choices, "invalid Tier B human audit decision")
-        checked[key] = {**item, "machine": actual, "human": observed["decision"],
+            agrees = actual == decision
+        require(decision in choices, "invalid Tier B human audit decision")
+        checked[key] = {**item, "machine": actual, "human": decision, "agreed": agrees,
                         "reason": observed["reason"], "claim_id": claim}
-        per_kind[(kind, "audited")] += 1
-        per_kind[(kind, "agreed")] += int(agrees)
-        per_kind[(kind, "corrected")] += int(not agrees)
-        per_kind[(kind, "unresolved")] += int(observed["decision"] in ("Unresolved", "source_unclear"))
-    require(checked.keys() == required.keys(), "Tier B human audit is incomplete")
-    needs_expansion = record["systematic_defect"] or (comparisons.count(False) * 10 > len(comparisons))
+    require(checked.keys() == required_by_id.keys(), "Tier B human audit is incomplete")
+    return [checked[key] for key in sorted(checked)]
+
+
+def verify_initial_human(record, sample, consensus, scope, sample_sha256, claim_aliases):
+    """Validate the initial record and derive the trigger from its frozen decisions."""
+    fields(record, "version reviewer session sample_sha256 systematic_defect decisions")
+    require(record["version"] == "tier-b-human-review-v1" and record["sample_sha256"] == sample_sha256
+            and nonempty(record["reviewer"]) and nonempty(record["session"])
+            and type(record["systematic_defect"]) is bool, "invalid Tier B initial human review provenance")
+    initial = _check_human_rows(record["decisions"], sample["decisions"], consensus, scope, claim_aliases)
+    comparisons = [row["agreed"] for row in initial if row["machine"] not in ("Unresolved", "source_unclear")]
+    return initial, record["systematic_defect"] or comparisons.count(False) * 10 > len(comparisons)
+
+
+def expansion_selection(links, consensus, scope, cohort, seed, initial):
+    prior = {row["id"] for row in initial}
+    sample = audit_sample(links, consensus, scope, cohort, seed)
+    return [row for row in sample["decisions"] if row["category"] == "full_company" and row["id"] not in prior]
+
+
+def verify_expansion_cohort(expansion, needs_expansion, cohort, human_cohort):
+    require(isinstance(expansion, list) and all(isinstance(company, str) for company in expansion)
+            and (not expansion or (len(expansion) == 8 and sorted(set(expansion)) == expansion
+                                   and set(expansion) <= set(cohort) - set(human_cohort))),
+            "invalid Tier B audit expansion cohort")
     require(bool(expansion) == needs_expansion, "Tier B human audit expansion does not follow the frozen rule")
-    return {"decisions": [checked[key] for key in sorted(checked)],
-            "counts": {kind: {key: per_kind[(kind, key)] for key in ("audited", "agreed", "corrected", "unresolved")}
-                       for kind in ("match", "source_scope")},
-            "expanded": bool(expansion)}
+
+
+def verify_human_expansion(record, initial_sha256, initial, additions, consensus, scope, claim_aliases):
+    fields(record, "version initial_sha256 expansion_cohort decisions")
+    require(record["version"] == "tier-b-human-expansion-v1" and record["initial_sha256"] == initial_sha256,
+            "Tier B audit expansion does not bind the frozen initial review")
+    appended = _check_human_rows(record["decisions"], additions, consensus, scope, claim_aliases, previous=initial)
+    decisions = sorted(initial + appended, key=lambda item: item["id"])
+    counts = {}
+    for kind in ("match", "source_scope"):
+        subset = [row for row in decisions if row["kind"] == kind]
+        agreed = sum(row["agreed"] for row in subset)
+        counts[kind] = {"audited": len(subset), "agreed": agreed, "corrected": len(subset) - agreed,
+                        "unresolved": sum(row["human"] in ("Unresolved", "source_unclear") for row in subset)}
+    return {"decisions": decisions, "counts": counts, "expanded": bool(record["expansion_cohort"])}
 
 
 def _bounds(outcomes, denominator, scored):
@@ -162,6 +174,7 @@ def company_rows(links, consensus, source_scope):
             "frozen_themes": len(labels),
             "scope_counts": {SCOPE_LABELS[code]: source_counts[code] for code in SCOPE_LABELS},
             "judge_agreement": sum(item["decision"] != "Unresolved" for item in decisions),
+            "judge_unresolved": sum(item["decision"] == "Unresolved" for item in decisions),
             "unmatched_moat_claims": len(result["unmatched_claim_ids"]) if result and scored else None,
             "possible_contradictions": sum(bool(item["contradictions"]) for item in decisions),
             "same_edge_contradictions": sum(len(set(item["contradictions"])) == 1 and len(item["contradictions"]) == 2
@@ -182,6 +195,7 @@ def _aggregate(rows):
     result = {"companies": len(rows), "abstentions": len(rows) - scored_companies,
               "coverage": scored_companies / len(rows) if rows else None,
               "judge_agreement": sum(row["judge_agreement"] for row in rows),
+              "judge_unresolved": sum(row["judge_unresolved"] for row in rows),
               "frozen_themes": total, "scope_counts": scope,
               "scope_shares": {label: count / total if total else None for label, count in scope.items()},
               "unmatched_moat_claims": sum(row["unmatched_moat_claims"] or 0 for row in rows),
@@ -235,44 +249,127 @@ def aggregate(rows, exclusions):
             "quantitative_only_exclusions": len(exclusions), "sections": views}
 
 
+VIEWS = ("full_benchmark", "addressable_10k")
+ENDPOINTS = ("lower", "upper")
+
+
+def _support(rows, contributes):
+    return len({row["company"] for row in rows if contributes(row)})
+
+
 def _endpoint_support(rows, view, bound):
-    # An endpoint and its complement both need company-level support.
-    values = [row[view][bound] for row in rows if view in row and row[view][bound] is not None]
-    return min(sum(value > 0 for value in values), sum(value < 1 for value in values))
+    scored = [row for row in rows if row[view][bound] is not None]
+    return min(_support(scored, lambda row: row[view][bound] > 0),
+               _support(scored, lambda row: row[view][bound] < 1))
+
+
+def _view_cells(rows, summary, view, *, paired):
+    cells = {}
+    for key in ("eligible_themes", "scored_themes", "matches", "no_matches", "unresolved"):
+        support = _support(rows, lambda row: row[view][key] > 0)
+        if key in ("matches", "no_matches", "unresolved"):
+            support = min(support, _support(rows, lambda row: row[view]["scored_themes"] > row[view][key]))
+        if key == "scored_themes" and not paired:
+            support = min(support, _support(rows, lambda row: row[view]["eligible_themes"] > row[view][key]))
+        cells[key] = (summary[key], support)
+    cells["scored_companies"] = (summary["scored_companies"], _support(rows, lambda row: row[view]["lower"] is not None))
+    for bound in ENDPOINTS:
+        cells[f"macro_{bound}"] = (summary[f"macro_{bound}"], _endpoint_support(rows, view, bound))
+    return cells
+
+
+def _run_cells(rows, summary, channel, *, paired_views=None):
+    paired = paired_views is not None
+    counts = {"companies": (summary["companies"], _support(rows, lambda row: True))}
+    scope_shares = {}
+    if not paired:
+        scored = _support(rows, lambda row: row["abstention"] is None)
+        abstained = _support(rows, lambda row: row["abstention"] is not None)
+        counts["abstentions"] = (summary["abstentions"], min(scored, abstained))
+        counts["coverage"] = (summary["coverage"], min(scored, abstained))
+    counts["frozen_themes"] = (summary["frozen_themes"], _support(rows, lambda row: row["frozen_themes"] > 0))
+    for label in SCOPE_LABELS.values():
+        support = min(_support(rows, lambda row: row["scope_counts"][label] > 0),
+                      _support(rows, lambda row: row["frozen_themes"] > row["scope_counts"][label]))
+        counts[label] = (summary["scope_counts"][label], support)
+        scope_shares[label] = (summary["scope_shares"][label], support)
+    agreement_support = min(_support(rows, lambda row: row["judge_agreement"] > 0),
+                            _support(rows, lambda row: row["judge_unresolved"] > 0))
+    for key in ("judge_agreement", "judge_unresolved"):
+        counts[key] = (summary[key], agreement_support)
+    if not paired:
+        diagnostics = ["unmatched_moat_claims", "possible_contradictions", "same_edge_contradictions"]
+        if channel in AI_TYPES:
+            diagnostics.append("insufficient_evidence")
+        for key in diagnostics:
+            support = min(_support(rows, lambda row: bool(row[key])), _support(rows, lambda row: not row[key]))
+            if key == "same_edge_contradictions":
+                support = min(support, _support(rows, lambda row: row["possible_contradictions"] > row[key]))
+            counts[key] = (summary[key], support)
+
+    result = {"counts": counts, "scope_shares": scope_shares}
+    if channel != DIAGNOSTIC:
+        for view in VIEWS:
+            view_rows = paired_views[view] if paired else rows
+            result[view] = _view_cells(view_rows, summary[view], view, paired=paired)
+        full_scored = {row["company"] for row in (paired_views["full_benchmark"] if paired else rows)
+                       if row["full_benchmark"]["lower"] is not None}
+        addressable_scored = {row["company"] for row in (paired_views["addressable_10k"] if paired else rows)
+                              if row["addressable_10k"]["lower"] is not None}
+        gap = len(full_scored - addressable_scored)
+        if gap:
+            value, support = result["addressable_10k"]["scored_companies"]
+            result["addressable_10k"]["scored_companies"] = (value, min(support, gap))
+    return result
+
+
+def _public_section(grouped, section, channel):
+    result = {run: _run_cells(grouped[run], section["runs"][run], channel) for run in RUNS}
+    union = {row["company"] for rows in grouped.values() for row in rows}
+    scored = {run: {row["company"] for row in grouped[run] if row["abstention"] is None} for run in RUNS}
+    common = scored["baseline"] & scored["candidate"]
+    margins = {"entrants": section["entrants"], "exits": section["exits"],
+               "both_scored": len(common), "neither_scored": len(union - set.union(*scored.values()))}
+    result["paired_margins"] = {key: (value, min(value, len(union) - value)) for key, value in margins.items()}
+    paired = {run: [row for row in grouped[run] if row["company"] in common] for run in RUNS}
+    by_view = {run: {} for run in RUNS}
+    if channel != DIAGNOSTIC:
+        for view in VIEWS:
+            eligible = [{row["company"] for row in paired[run] if row[view]["lower"] is not None} for run in RUNS]
+            shared = eligible[0] & eligible[1]
+            for run in RUNS:
+                by_view[run][view] = [row for row in paired[run] if row["company"] in shared]
+    result["paired"] = {run: _run_cells(paired[run], section["paired"][run], channel, paired_views=by_view[run])
+                        for run in RUNS}
+    if channel != DIAGNOSTIC:
+        for view in VIEWS:
+            left, right = ({row["company"]: row[view] for row in by_view[run][view]} for run in RUNS)
+            changes = {}
+            for bound in ENDPOINTS:
+                changed = sum(left[company][bound] != right[company][bound] for company in left)
+                support = min(changed, *(_endpoint_support(by_view[run][view], view, bound) for run in RUNS))
+                key = f"macro_{bound}"
+                changes[key] = (section["paired_delta"][view][key], support)
+            result.setdefault("paired_delta", {})[view] = changes
+    return result
+
+
+def _protected_cells(tree):
+    return any(_protected_cells(value) if isinstance(value, dict) else value[1] < PUBLIC_DISCLOSURE_MIN_CELL
+               for value in tree.values())
+
+
+def _publish_cells(tree, protected):
+    return {key: (_publish_cells(value, protected) if isinstance(value, dict)
+                  else _secondary_suppressed_count(value[1]) if protected else value[0])
+            for key, value in tree.items()}
 
 
 def public_report(private, rows):
-    """Project only allowlisted cells. Protect linked counts and both recall views."""
-    proposed = {}
-    counts = {}
+    """Project allowlisted values under connected suppression across runs and views."""
+    cells = {}
     for channel in CHANNELS:
-        for run in RUNS:
-            group = [row for row in rows if row["channel"] == channel and row["run"] == run]
-            metrics = private["sections"][channel]["runs"][run]
-            for category in SCOPE_LABELS.values():
-                supporting = sum(row["scope_counts"][category] > 0 for row in group)
-                support = min(supporting, len(group) - supporting)
-                counts[(channel, run, category)] = (metrics["scope_counts"][category], support)
-            for count in ("unmatched_moat_claims", "insufficient_evidence", "possible_contradictions",
-                          "same_edge_contradictions"):
-                supporting = sum(bool(row[count]) for row in group)
-                counts[(channel, run, count)] = (metrics[count], min(supporting, len(group) - supporting))
-            if channel == DIAGNOSTIC:
-                continue
-            for view in ("full_benchmark", "addressable_10k"):
-                for bound in ("lower", "upper"):
-                    proposed[(channel, run, view, bound)] = (
-                        metrics[view][f"macro_{bound}"], _endpoint_support(group, view, bound),
-                    )
-    # All numeric cells share the frozen cohort or a linked denominator.
-    # A protected cell withholds the numeric family across runs and channels.
-    protected = any(support < PUBLIC_DISCLOSURE_MIN_CELL
-                    for _, support in (*proposed.values(), *counts.values()))
-    result = {}
-    for (channel, run, view, bound), (value, support) in proposed.items():
-        cell = _secondary_suppressed_count(support) if protected else value
-        result.setdefault(channel, {}).setdefault(run, {}).setdefault(view, {})[f"macro_{bound}"] = cell
-    for (channel, run, name), (value, support) in counts.items():
-        cell = _secondary_suppressed_count(support) if protected else value
-        result.setdefault(channel, {}).setdefault(run, {}).setdefault("counts", {})[name] = cell
-    return {"version": "tier-b-public-v1", "methodology": METHODOLOGY, "sections": result}
+        grouped = {run: [row for row in rows if row["channel"] == channel and row["run"] == run] for run in RUNS}
+        cells[channel] = _public_section(grouped, private["sections"][channel], channel)
+    return {"version": "tier-b-public-v1", "methodology": METHODOLOGY,
+            "sections": _publish_cells(cells, _protected_cells(cells))}

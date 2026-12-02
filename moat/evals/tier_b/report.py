@@ -380,18 +380,38 @@ def _protected_scope_counts(groups, axes):
     return False
 
 
-def _protected_linked_scopes(cohorts_by_channel):
-    for channels in combinations(cohorts_by_channel, 2):
-        first, second = channels
-        if THEME_SECTION[first] != THEME_SECTION[second]:
-            continue
-        linked = {(*key, channel): rows for channel in channels for key, rows in cohorts_by_channel[channel].items()}
-        if _protected_scope_counts(linked, (RUNS, COHORTS, channels)):
+def _protected_recall_counts(groups, axes, keys):
+    for key in keys:
+        counts = {cell: {row["company"]: row[cell[2]][key] for row in rows} for cell, rows in groups.items()}
+        fixed = ()
+        if key == "eligible_themes":
+            fixed = {(cohort, "full_benchmark") for cohort in COHORTS}
+        elif key == "scored_themes":
+            fixed = {("paired", "full_benchmark")}
+        if _protected_count_grid(counts, axes, fixed_across_runs=fixed):
             return True
     return False
 
 
-def _protected_subtractions(cohorts, paired_views, channel):
+def _linked_groups(groups_by_channel, channels):
+    return {(*cell, channel): rows for channel in channels for cell, rows in groups_by_channel[channel].items()}
+
+
+def _protected_linked_sections(cohorts_by_channel, recall_by_channel):
+    for channels in combinations(cohorts_by_channel, 2):
+        first, second = channels
+        if THEME_SECTION[first] != THEME_SECTION[second]:
+            continue
+        if _protected_scope_counts(_linked_groups(cohorts_by_channel, channels), (RUNS, COHORTS, channels)):
+            return True
+        if all(recall_by_channel[channel] for channel in channels) and _protected_recall_counts(
+            _linked_groups(recall_by_channel, channels), (RUNS, COHORTS, VIEWS, channels), VIEW_OUTCOMES,
+        ):
+            return True
+    return False
+
+
+def _protected_subtractions(cohorts, recall_groups, channel):
     runs = {(run,): cohorts[(run, "overall")] for run in RUNS}
     for key in _diagnostic_counts(channel):
         if _protected_count_grid(_counts_by_company(runs, lambda row: row[key]), (RUNS,)):
@@ -404,25 +424,7 @@ def _protected_subtractions(cohorts, paired_views, channel):
             return True
     if _protected_scope_counts(cohorts, axes):
         return True
-    if channel == DIAGNOSTIC:
-        return False
-
-    for key in VIEW_COUNTS:
-        counts = {
-            (run, cohort, view): {
-                row["company"]: row[view][key]
-                for row in (cohorts[(run, cohort)] if cohort == "overall" else paired_views[run][view])
-            }
-            for run, cohort, view in product(RUNS, COHORTS, VIEWS)
-        }
-        fixed = ()
-        if key == "eligible_themes":
-            fixed = {(cohort, "full_benchmark") for cohort in COHORTS}
-        elif key == "scored_themes":
-            fixed = {("paired", "full_benchmark")}
-        if _protected_count_grid(counts, (RUNS, COHORTS, VIEWS), fixed_across_runs=fixed):
-            return True
-    return False
+    return bool(recall_groups) and _protected_recall_counts(recall_groups, (RUNS, COHORTS, VIEWS), VIEW_COUNTS)
 
 
 def _public_section(grouped, section, channel):
@@ -454,7 +456,13 @@ def _public_section(grouped, section, channel):
                 changes[key] = (section["paired_delta"][view][key], support)
             result.setdefault("paired_delta", {})[view] = changes
     cohorts = {(run, cohort): groups[run] for cohort, groups in (("overall", grouped), ("paired", paired)) for run in RUNS}
-    return result, cohorts, _protected_subtractions(cohorts, by_view, channel)
+    recall_groups = {}
+    if channel != DIAGNOSTIC:
+        recall_groups = {
+            (run, cohort, view): cohorts[(run, cohort)] if cohort == "overall" else by_view[run][view]
+            for run, cohort, view in product(RUNS, COHORTS, VIEWS)
+        }
+    return result, cohorts, recall_groups
 
 
 def _protected_cells(tree):
@@ -472,13 +480,17 @@ def public_report(private, rows):
     """Project allowlisted values under connected suppression."""
     cells = {}
     cohorts_by_channel = {}
+    recall_by_channel = {}
     protected_subtraction = False
     for channel in CHANNELS:
         grouped = {run: [row for row in rows if row["channel"] == channel and row["run"] == run] for run in RUNS}
-        cells[channel], cohorts_by_channel[channel], channel_protected = _public_section(
+        cells[channel], cohorts, recall_groups = _public_section(
             grouped, private["sections"][channel], channel,
         )
-        protected_subtraction |= channel_protected
-    protected = protected_subtraction or _protected_cells(cells) or _protected_linked_scopes(cohorts_by_channel)
+        cohorts_by_channel[channel] = cohorts
+        recall_by_channel[channel] = recall_groups
+        protected_subtraction |= _protected_subtractions(cohorts, recall_groups, channel)
+    protected = (protected_subtraction or _protected_cells(cells)
+                 or _protected_linked_sections(cohorts_by_channel, recall_by_channel))
     return {"version": "tier-b-public-v1", "methodology": METHODOLOGY,
             "sections": _publish_cells(cells, protected)}

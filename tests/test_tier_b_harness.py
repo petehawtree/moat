@@ -1348,9 +1348,10 @@ def _supported_public_rows(entrant_count):
                 diagnostic = int(scored and diagnostic_index % 2 == 0)
                 candidate = int(run == "candidate")
                 if channel in SECONDARY:
-                    available, unavailable = 7 - candidate, 4 + 2 * candidate
-                    addressable_matches = addressable_unresolved = 1 + candidate
-                    outside_matches = outside_unresolved = 2 + candidate
+                    # Vary each outcome across both runs, views, and linked sections.
+                    available, unavailable = (6, 4) if run == "baseline" else (9, 2)
+                    addressable_matches, addressable_unresolved = (2, 1) if run == "baseline" else (1, 7)
+                    outside_matches = outside_unresolved = 4 if run == "baseline" else 1
                 else:
                     available, unavailable = 9 + candidate, 3 + candidate
                     addressable_matches, addressable_unresolved = 3 + candidate, 2 + candidate
@@ -1402,6 +1403,9 @@ def test_public_report_includes_interpretation_counts_when_fully_supported():
         secondary_row = sections[secondary]["paired"]["baseline"]
         assert [primary_row["counts"][label], secondary_row["counts"][label]] == [27, 36]
         assert secondary_row["scope_shares"][label] == pytest.approx(4 / 15)
+        assert [primary_row["full_benchmark"]["matches"], secondary_row["full_benchmark"]["matches"]] == [36, 54]
+        assert [primary_row["addressable_10k"]["matches"], secondary_row["addressable_10k"]["matches"]] == [27, 18]
+        assert secondary_row["full_benchmark"]["macro_lower"] == pytest.approx(6 / 15)
 
 
 def test_public_report_protects_linked_counts_when_a_paired_margin_is_small():
@@ -1594,6 +1598,45 @@ def test_public_report_suppresses_one_company_source_scope_difference_between_li
                 assert group[run]["counts"][label] == "withheld_secondary_suppression"
                 assert group[run]["scope_shares"][label] == "withheld_secondary_suppression"
                 assert group[run]["full_benchmark"]["macro_lower"] == "withheld_secondary_suppression"
+
+
+@pytest.mark.parametrize(("primary", "secondary"), (
+    ("management", "management_quality"), ("bull", "bull_thesis"),
+))
+@pytest.mark.parametrize(("view", "expected"), (
+    ("full_benchmark", [36, 37]), ("addressable_10k", [27, 28]),
+))
+def test_public_report_suppresses_one_company_linked_section_match_difference(primary, secondary, view, expected):
+    rows = _supported_public_rows(5)
+    paired_companies = {f"fixture-{index}" for index in range(9)}
+    primary_matches = {row["company"]: row[view]["matches"] for row in rows
+                       if row["channel"] == primary and row["run"] == "baseline"}
+    original_scope = deepcopy([row["scope_counts"] for row in rows])
+    paired_secondary = [row for row in rows if row["channel"] == secondary and row["run"] == "baseline"
+                        and row["company"] in paired_companies]
+
+    def set_matches(row, matched):
+        if view == "addressable_10k":
+            change = matched - row[view]["matches"]
+            _set_match_count(row, "full_benchmark", row["full_benchmark"]["matches"] + change)
+        _set_match_count(row, view, matched)
+
+    for row in paired_secondary:
+        set_matches(row, primary_matches[row["company"]])
+    changed = next(row for row in paired_secondary if row["company"] == "fixture-0")
+    set_matches(changed, changed[view]["matches"] + 1)
+
+    assert [row["scope_counts"] for row in rows] == original_scope
+    private = aggregate(rows, EXCLUSIONS)
+    sections = private["sections"]
+    assert [sections[channel]["paired"]["baseline"][view]["matches"] for channel in (primary, secondary)] == expected
+    projection = public_report(private, rows)
+    assert '"suppressed_lt_5"' not in json.dumps(projection)
+    for channel in (primary, secondary):
+        paired = projection["sections"][channel]["paired"]["baseline"]
+        for recall_view in ("full_benchmark", "addressable_10k"):
+            for field in ("matches", "no_matches", "unresolved", "macro_lower", "macro_upper"):
+                assert paired[recall_view][field] == "withheld_secondary_suppression"
 
 
 def test_public_report_suppresses_one_contributor_to_paired_change_outside_addressable_view():
